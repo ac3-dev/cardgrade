@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SlabReady · free card pre-grader</title>
+<meta name="description" content="Free trading card pre-grader. Upload front and back photos and get estimated PSA, BGS, CGC, TAG and SGC grades with measured centering, corner and edge checks. Runs in your browser; photos never leave your device.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Barlow:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="wrap">
+  <div class="brand"><i></i><b>SlabReady</b><span>Free · no sign-up · photos stay on your device</span></div>
+  <div class="hero">
+    <h1>Grade your card</h1>
+    <p>Two photos in. Estimated grades for PSA, BGS, CGC, TAG and SGC out.</p>
+  </div>
+</div>
+
+<main class="wrap" id="form">
+  <section class="panel">
+    <div class="tip">
+      <b>Before you shoot</b>
+      <p>Card out of the sleeve, on a plain background that contrasts with its border. Camera straight above the card, all four edges in frame.</p>
+      <details><summary>Photo tips for accurate centering</summary>
+        <ul>
+          <li>Hold the phone flat, directly above the card. A tilted shot can throw centering off by several points.</li>
+          <li>Use a background that contrasts with the border: a dark mat for silver or white borders, a light one for dark borders.</li>
+          <li>Turn off flash and angle the lamp so there's no glare on the holo.</li>
+          <li>Fill most of the frame with the card without cutting off any corner.</li>
+        </ul>
+      </details>
+    </div>
+
+    <label class="lb" for="type">Card type</label>
+    <select id="type">
+      <option value="sports">Sports card</option>
+      <option value="pokemon">Pokémon</option>
+      <option value="tcg">Magic, One Piece or other TCG</option>
+      <option value="nonsport">Non-sport</option>
+    </select>
+
+    <div class="drops">
+      <label class="drop" id="dFront">
+        <input type="file" accept="image/*,.heic,.heif,.hif,.tif,.tiff,.avif,.webp,.bmp,.png,.jpg,.jpeg,.gif" id="fFront" aria-label="Front photo">
+        <div><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 8h4l2-3h6l2 3h4v11H3z"/><circle cx="12" cy="13" r="3.5"/></svg><strong>Front photo</strong><small>JPG, PNG, HEIC, WebP, TIFF and more</small></div>
+      </label>
+      <label class="drop" id="dBack">
+        <input type="file" accept="image/*,.heic,.heif,.hif,.tif,.tiff,.avif,.webp,.bmp,.png,.jpg,.jpeg,.gif" id="fBack" aria-label="Back photo">
+        <div><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M3 8h4l2-3h6l2 3h4v11H3z"/><circle cx="12" cy="13" r="3.5"/></svg><strong>Back photo</strong><small>JPG, PNG, HEIC, WebP, TIFF and more</small></div>
+      </label>
+    </div>
+
+    <button class="go" id="go" disabled>Add both photos</button>
+    <div class="status" id="status"><div class="spin"></div><span id="stText">Measuring your card…</span></div>
+    <div class="err" id="err" role="alert"></div>
+    <p class="fine">Free. Your photos are analyzed right here in your browser and never uploaded anywhere. Grades are estimates, not a guarantee.</p>
+  </section>
+
+  <section class="panel checks">
+    <h2>What gets checked</h2>
+    <dl>
+      <dt>Centering</dt><dd>Border widths measured on all four sides, front and back, and compared to each company's limit for every grade</dd>
+      <dt>Corners</dt><dd>All eight, checked for whitening along the very edge</dd>
+      <dt>Edges</dt><dd>White flecks and wear along all four sides, front and back</dd>
+      <dt>Surface</dt><dd>A light scan brings out scratches, dents and print lines for you to look over</dd>
+    </dl>
+  </section>
+</main>
+
+<section class="wrap" id="results">
+  <div class="sec">
+    <div class="sum">
+      <div><h1>Your estimate</h1><div class="meta" id="rMeta"></div></div>
+      <div class="best"><small id="rBestCo">Best bet</small><b id="rBest">—</b></div>
+    </div>
+    <div class="rec" id="rRec"></div>
+    <div class="pq" id="rPq"></div>
+  </div>
+
+  <div class="sec">
+    <h2>Grades by company</h2>
+    <div class="cos" id="cos"></div>
+    <p class="holds" id="holds"></p>
+  </div>
+
+  <div class="sec">
+    <h2>Light scan</h2>
+    <p class="muted" style="margin:-4px 0 12px">Simulated low-angle light and a scratch finder, made from your photos. They exaggerate texture so scratches, dents and print lines stand out. Tap any scan to look closer. Foil and textured cards will look busy; that's the pattern, not damage.</p>
+    <div class="scans" id="scans"></div>
+  </div>
+
+  <div class="sec">
+    <h2>View card</h2>
+    <div class="viewer">
+      <div class="vstage" id="vstage" tabindex="0" aria-label="3D card view. Drag or use the arrow keys to rotate.">
+        <div class="v3" id="v3">
+          <div class="e" style="transform:translateZ(-1px)"></div><div class="e" style="transform:translateZ(0)"></div><div class="e" style="transform:translateZ(1px)"></div>
+          <div class="f fr"><img id="vFront" alt="Front of your card"><div class="gl"></div></div>
+          <div class="f bk"><img id="vBack" alt="Back of your card"><div class="gl"></div></div>
+        </div>
+        <canvas class="loupe" id="loupe" width="220" height="220" hidden></canvas>
+      </div>
+      <div class="vbar">
+        <button id="vbF" aria-pressed="true">Front</button>
+        <button id="vbB" aria-pressed="false">Back</button>
+        <button id="vbS" aria-pressed="true">Auto-spin</button>
+        <button id="vbM" aria-pressed="false">Magnifier</button>
+        <button id="vbR" title="Turn the side you're looking at upside down">Rotate 180°</button>
+      </div>
+      <div class="vnote">Drag to spin. Built from your photos, straightened and cropped to the card. Turn on the Magnifier and move over the card to look closer. If a side is upside down, show it and press Rotate 180°.</div>
+    </div>
+  </div>
+
+  <div class="sec">
+    <h2>Centering</h2>
+    <div class="two" id="cent"></div>
+    <div class="panel" style="margin-top:14px;padding:6px 8px"><div class="scroll"><table id="capTable"></table></div></div>
+    <p class="muted" style="font-size:14px;margin:8px 0 0">Yellow lines show where the border was measured. A single photo is accurate to about ±2 points; a tilted shot can be off by more.</p>
+  </div>
+
+  <div class="sec">
+    <h2>Corners and whitening</h2>
+    <p class="muted" style="margin:-4px 0 12px;font-size:15px">Red marks any whitening found along the edge. White, silver and foil borders hide whitening, so those are marked as hard to judge.</p>
+    <h3 style="font-size:18px;text-transform:uppercase;margin-bottom:8px">Front</h3>
+    <div class="corners" id="cFront"></div>
+    <h3 style="font-size:18px;text-transform:uppercase;margin:16px 0 8px">Back</h3>
+    <div class="corners" id="cBack"></div>
+  </div>
+
+  <div class="sec">
+    <h2>Edges</h2>
+    <div class="panel" style="padding:6px 8px"><div class="scroll"><table id="edges"></table></div></div>
+  </div>
+
+  <div class="sec">
+    <h2>Problem map</h2>
+    <p class="muted" style="margin:-4px 0 12px;font-size:15px">Everything the check found, marked on your card. Tap a side to look closer.</p>
+    <div class="legend"><span><i class="k-red"></i>Whitening on edges and corners</span><span><i class="k-org"></i>Possible scratch, scuff or spot</span><span><i class="k-hatch"></i>Too busy to check (foil or detailed art)</span></div>
+    <div class="two" id="pmap"></div>
+    <ul class="finds" id="finds"></ul>
+  </div>
+
+  <div class="sec">
+    <h2>What this can't check</h2>
+    <p class="muted">Trimming, recoloring, pressing, authenticity, and fine surface flaws the camera didn't catch. Graders look at the card in hand under magnification, so treat this as a guide, not a guarantee.</p>
+  </div>
+
+  <button class="again" id="again">Grade another card</button>
+</section>
+
+<div class="lb-wrap" id="lbx" hidden>
+  <div class="lb-bar"><span id="lbxCap"></span><span class="lb-btns"><button id="lbxOut" aria-label="Zoom out">−</button><button id="lbxIn" aria-label="Zoom in">+</button><button id="lbxFit">Fit</button><button id="lbxClose" aria-label="Close">Close</button></span></div>
+  <div class="lb-stage" id="lbxStage"><img id="lbxImg" alt=""></div>
+  <div class="lb-hint">Drag to move · pinch, scroll or +/− to zoom · Esc to close</div>
+</div>
+
+<div class="wrap"><footer>SlabReady is an independent tool and isn't affiliated with PSA, Beckett, CGC, TAG or SGC. Grade standards change; check each company's site before submitting. HEIC support uses <a href="heic-to-LICENSE.txt">heic-to</a> (LGPL); TIFF support uses <a href="UTIF-LICENSE.txt">UTIF.js</a> (MIT).</footer></div>
+
+<script src="formats.js"></script>
+<script src="detect.js"></script>
+<script src="analyze.js"></script>
+<script src="grade.js"></script>
+<script src="lightscan.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

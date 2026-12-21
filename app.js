@@ -1,0 +1,406 @@
+/* SlabReady - page logic: uploads, analysis, results */
+{
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const files = { front: null, back: null };
+const cur = { front: null, back: null, m: null, src: {} };
+const OUT_W = 1000;
+
+/* ---------- uploads ---------- */
+function bindDrop(side, dropId, inputId) {
+  const d = $(dropId), inp = $(inputId);
+  const take = async f => {
+    if (!f) return;
+    showErr('');
+    files[side] = null; ready();
+    d.querySelector('img')?.remove(); d.querySelector('.tag')?.remove();
+    const t = document.createElement('span'); t.className = 'tag'; t.textContent = 'Converting…'; d.append(t);
+    try {
+      const blob = await normalize(f);
+      files[side] = blob;
+      const img = new Image(); img.alt = side + ' preview'; img.src = URL.createObjectURL(blob);
+      t.textContent = side; d.insertBefore(img, t);
+    } catch (e) {
+      t.remove();
+      const k = String(e?.kind || '').toUpperCase();
+      showErr(`That ${k && k !== 'UNKNOWN' ? k + ' ' : ''}file couldn't be opened as a photo. Try exporting it as a JPG or PNG.`);
+    }
+    ready();
+  };
+  inp.addEventListener('change', () => take(inp.files[0]));
+  d.addEventListener('dragover', e => { e.preventDefault(); d.classList.add('over'); });
+  d.addEventListener('dragleave', () => d.classList.remove('over'));
+  d.addEventListener('drop', e => { e.preventDefault(); d.classList.remove('over'); take(e.dataTransfer.files[0]); });
+}
+bindDrop('front', 'dFront', 'fFront');
+bindDrop('back', 'dBack', 'fBack');
+
+function ready() {
+  const ok = files.front && files.back;
+  $('go').disabled = !ok;
+  $('go').textContent = ok ? 'Grade card' : (files.front || files.back ? 'Add the other photo' : 'Add both photos');
+}
+function showErr(m) { const e = $('err'); e.textContent = m; e.style.display = m ? 'block' : 'none'; }
+
+/* ---------- image helpers ---------- */
+function loadImg(b) { return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = URL.createObjectURL(b); }); }
+function scaled(img, max) {
+  const s = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+  const c = document.createElement('canvas'); c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); return c;
+}
+function rotate(c, deg) {
+  deg = ((deg % 360) + 360) % 360; if (!deg) return c;
+  const o = document.createElement('canvas'), sw = deg % 180 !== 0;
+  o.width = sw ? c.height : c.width; o.height = sw ? c.width : c.height;
+  const g = o.getContext('2d'); g.translate(o.width / 2, o.height / 2); g.rotate(deg * Math.PI / 180); g.drawImage(c, -c.width / 2, -c.height / 2);
+  return o;
+}
+// Pokémon card backs: the red half of the Poké Ball always goes on top
+function pokeBackRot(c) {
+  const d = c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, c.width, c.height).data;
+  let n = 0, sx = 0, sy = 0;
+  for (let y = 0; y < c.height; y += 3) for (let x = 0; x < c.width; x += 3) {
+    const i = (y * c.width + x) * 4, r = d[i], g = d[i + 1], b = d[i + 2];
+    if (r > 140 && r > g * 1.8 && r > b * 1.8) { n++; sx += x; sy += y; }
+  }
+  if (n < 200) return null;
+  const mx = sx / n - c.width / 2, my = sy / n - c.height / 2;
+  if (c.width > c.height) return mx < 0 ? 90 : 270;
+  return my > 0 ? 180 : 0;
+}
+const tick = () => new Promise(r => setTimeout(r, 20));
+// trim a sliver off every side (0.6%) so the 3D card never shows table or mat along its edges
+function tight(c, f = 0.006) {
+  const dx = Math.round(c.width * f), dy = Math.round(c.height * f);
+  const o = document.createElement('canvas'); o.width = c.width; o.height = c.height;
+  o.getContext('2d').drawImage(c, dx, dy, c.width - 2 * dx, c.height - 2 * dy, 0, 0, o.width, o.height);
+  return o;
+}
+
+/* ---------- grade ---------- */
+async function prepare(side, blob, type) {
+  const img = await loadImg(blob);
+  const c = scaled(img, 2000);
+  const found = CardFind.detect(c);
+  if (!found) return null;
+  let flat = CardFind.warp(c, found, -0.002, OUT_W);
+  let rot = 0;
+  if (side === 'back' && type === 'pokemon') { const r = pokeBackRot(flat); if (r !== null) rot = r; }
+  if (!rot && flat.width > flat.height) rot = 90;
+  flat = rotate(flat, rot);
+  const q = found.quad, cardPx = Math.hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]) / c.width * img.naturalWidth;
+  return { canvas: flat, cardPx: Math.min(cardPx, Math.hypot(q[3][0] - q[0][0], q[3][1] - q[0][1]) / c.width * img.naturalWidth) };
+}
+
+async function grade() {
+  showErr('');
+  $('go').disabled = true;
+  const st = $('status'), stT = $('stText'); st.classList.add('on');
+  try {
+    const type = $('type').value;
+    stT.textContent = 'Finding the card edges…'; await tick();
+    const [f, b] = [await prepare('front', files.front, type), await prepare('back', files.back, type)];
+    if (!f || !b) {
+      const which = !f && !b ? 'either photo' : !f ? 'the front photo' : 'the back photo';
+      showErr(`Couldn't find the card's edges in ${which}. Take the card out of its sleeve, lay it on a plain background that contrasts with the border, and make sure all four corners are in the shot.`);
+      return;
+    }
+    cur.src = { front: f, back: b };
+    cur.front = f.canvas; cur.back = b.canvas;
+    stT.textContent = 'Measuring centering, corners and edges…'; await tick();
+    analyzeAll();
+    stT.textContent = 'Running the light scan…'; await tick();
+    renderScans();
+    renderAll();
+    $('form').style.display = 'none';
+    $('results').classList.add('on');
+    scrollTo({ top: 0, behavior: 'smooth' });
+    view.reset();
+  } catch (e) {
+    console.error(e);
+    showErr('Something went wrong while measuring. Try again with a clearer photo.');
+  } finally {
+    st.classList.remove('on'); ready();
+  }
+}
+$('go').addEventListener('click', grade);
+
+function analyzeAll() {
+  cur.m = {
+    front: Analyze.run(cur.front, { cardPx: cur.src.front.cardPx }),
+    back: Analyze.run(cur.back, { cardPx: cur.src.back.cardPx }),
+  };
+}
+const answers = () => ({});   // surface isn't measured from photos; the light scan is there for the visitor to look over
+
+/* ---------- render ---------- */
+const CO = ['PSA', 'BGS', 'CGC', 'TAG', 'SGC'];
+const tone = s => s == null ? 'p-na' : s >= 9.5 ? 'p-ok' : s >= 8.5 ? 'p-warn' : 'p-bad';
+const fmt = s => s == null ? 'Hard to judge' : String(s);
+const TYPE_NAMES = { sports: 'Sports card', pokemon: 'Pokémon card', tcg: 'Trading card game card', nonsport: 'Non-sport card' };
+
+function renderGrades() {
+  const type = $('type').value, tcg = type === 'pokemon' || type === 'tcg';
+  const r = Grade.run(cur.m, answers(), tcg);
+  const C = r.companies;
+  $('rMeta').textContent = TYPE_NAMES[type] + ' · measured from your photos';
+  $('rBestCo').textContent = 'Best bet · ' + r.best;
+  $('rBest').textContent = C[r.best].grade;
+  $('rRec').innerHTML = '<b>Recommendation</b>' + esc(r.why);
+  const iss = [...new Set([...cur.m.front.quality, ...cur.m.back.quality])];
+  const lowConf = Math.min(cur.m.front.centering.conf, cur.m.back.centering.conf) < 0.2;
+  if (lowConf) iss.push('The border on one side was hard to find, so centering is less certain. Check the yellow lines in the centering section.');
+  $('rPq').textContent = iss.length ? 'Photo notes: ' + iss.join(' ') : '';
+
+  $('cos').innerHTML = CO.map(k => {
+    const g = C[k];
+    let extra = '';
+    if (k === 'BGS') extra = `<div class="subs">${[['centering', 'Cent.'], ['corners', 'Corn.'], ['edges', 'Edges'], ['surface', 'Surf.']].map(([s, n]) => `<span><b>${s === 'surface' ? '?' : g.subs[s]}</b>${n}</span>`).join('')}</div>`;
+    if (k === 'TAG') extra = `<div class="rng">Estimated score ${g.score} / 1000${g.score >= 950 ? '' : ` · ${950 - g.score} short of a 10`}</div>`;
+    const note = {
+      PSA: 'One 10 tier. Allows about 55/45 front centering.',
+      BGS: 'Pristine needs 50/50; Black Label needs four 10 subgrades.',
+      CGC: 'Pristine needs 50/50 and a flawless card; Gem Mint allows 55/45.',
+      TAG: 'Scored from imaging. No 9.5: a card below 950 is a 9.',
+      SGC: 'Pristine allows about 55/45; Gem Mint about 60/40.',
+    }[k];
+    return `<article class="co${k === r.best ? ' top' : ''}"><header><h3>${k}</h3><span class="g">${g.grade}</span></header>
+      <div class="lbl">${esc(g.label)}</div>${extra}<div class="rng">${note}</div></article>`;
+  }).join('');
+  $('holds').textContent = (r.holds.length ? 'Holding it back: ' + r.holds.join('; ') + '. ' : 'Nothing measurable is holding it back. ') + 'These grades assume a clean surface: look over the light scan and your card under a lamp, since a scratch or dent would lower them.';
+}
+
+function renderAll() {
+  renderGrades();
+  cur.view = { front: tight(cur.front), back: tight(cur.back) };
+  $('vFront').src = cur.view.front.toDataURL('image/jpeg', 0.9);
+  $('vBack').src = cur.view.back.toDataURL('image/jpeg', 0.9);
+
+  // centering: card thumbnail with the measured border lines
+  const type = $('type').value, tcg = type === 'pokemon' || type === 'tcg';
+  $('cent').innerHTML = '';
+  for (const side of ['front', 'back']) {
+    const c = cur.m[side].centering, src = cur[side];
+    const box = document.createElement('div'); box.className = 'panel cbox';
+    const w = Math.max(c.lr[0], c.lr[1], c.tb[0], c.tb[1]);
+    box.innerHTML = `<h3>${side}<span class="muted" style="font-size:16px">worst ${Math.round(w)}/${100 - Math.round(w)}</span></h3>`;
+    const cv = document.createElement('canvas'); cv.width = 500; cv.height = Math.round(500 * src.height / src.width); cv.className = 'cimg';
+    const g = cv.getContext('2d'); g.drawImage(src, 0, 0, cv.width, cv.height);
+    const k = cv.width / src.width;
+    const lines = [[c.L * k, 0, c.L * k, cv.height], [cv.width - c.R * k, 0, cv.width - c.R * k, cv.height], [0, c.T * k, cv.width, c.T * k], [0, cv.height - c.B * k, cv.width, cv.height - c.B * k]];
+    // dark outline under a bright line, so it shows on silver, white and dark borders alike
+    for (const [col, lw, dash] of [['rgba(0,0,0,.85)', 4, []], ['#ffcb05', 2, [7, 4]]]) {
+      g.strokeStyle = col; g.lineWidth = lw; g.setLineDash(dash);
+      lines.forEach(([a, b, x, y]) => { g.beginPath(); g.moveTo(a, b); g.lineTo(x, y); g.stroke(); });
+    }
+    box.append(cv);
+    const rat = (name, p) => { const d = document.createElement('div'); d.className = 'rat'; d.innerHTML = `<h4>${name}<b>${Math.round(p[0])}/${Math.round(p[1])}</b></h4><div class="rbar"><i style="width:${Math.min(100, p[0])}%"></i><s></s></div>`; return d; };
+    box.append(rat('Left / right', c.lr), rat('Top / bottom', c.tb));
+    $('cent').append(box);
+  }
+  const fw = Math.max(...cur.m.front.centering.lr, ...cur.m.front.centering.tb), bw = Math.max(...cur.m.back.centering.lr, ...cur.m.back.centering.tb);
+  const capLbl = (co, v) => v >= 10.5 ? 'Pristine 10' : co === 'BGS' && v >= 10 ? 'Pristine 10' : String(v);
+  $('capTable').innerHTML = `<thead><tr><th>Company</th><th>Front limit for a 10</th><th>Best grade this centering allows</th></tr></thead><tbody>` +
+    [['PSA', '55/45'], ['BGS', '50/50 (Pristine), 55/45 (9.5)'], ['CGC', '50/50 (Pristine), 55/45 (Gem Mint)'], ['TAG', '~55/45'], ['SGC', '~55/45 (Pristine), ~60/40 (Gem Mint)']]
+      .map(([k, lim]) => { const v = capFor(k, fw, bw, tcg); return `<tr><td><b>${k}</b></td><td>${lim}</td><td><span class="pill ${v >= 10 ? 'p-ok' : v >= 9 ? 'p-warn' : 'p-bad'}">${capLbl(k, v)}</span></td></tr>`; }).join('') + '</tbody>';
+
+  drawCorners();
+
+  // edges table
+  $('edges').innerHTML = `<thead><tr><th>Side</th><th>Edge</th><th>Score</th><th>Notes</th></tr></thead><tbody>` +
+    ['front', 'back'].flatMap(s => ['top', 'right', 'bottom', 'left'].map(e => {
+      const d = cur.m[s].edges[e];
+      const note = d.light ? 'Light or silver border hides whitening' : d.score >= 10 ? (d.foil ? 'Clean (foil border, lower confidence)' : 'Clean') : d.score >= 9.5 ? 'A few white flecks' : 'Whitening or chipping along the edge';
+      return `<tr><td>${s[0].toUpperCase() + s.slice(1)}</td><td>${e[0].toUpperCase() + e.slice(1)}</td><td><span class="pill ${tone(d.score)}">${fmt(d.score)}</span></td><td>${note}</td></tr>`;
+    })).join('') + '</tbody>';
+}
+function capFor(co, fw, bw, tcg) {
+  // mirror of Grade's centering caps, for the table
+  const step = (w, list, floor) => { for (const [lim, g] of list) if (w <= lim) return g; return floor; };
+  switch (co) {
+    case 'PSA': return Math.min(step(fw, [[55.5, 10], [60.5, 9], [65.5, 8], [70.5, 7], [80.5, 6]], 5), step(bw, [[75.5, 10], [90.5, 9]], 8));
+    case 'BGS': return Math.min(step(fw, [[50.5, 10], [55.5, 9.5], [60.5, 9], [65.5, 8.5], [70.5, 8]], 7), step(bw, [[55.5, 10], [60.5, 9.5], [80.5, 9]], 8.5));
+    case 'CGC': return Math.min(step(fw, [[50.5, 10.5], [55.5, 10], [60.5, 9], [65.5, 8], [70.5, 7]], 6), step(bw, [[75.5, 10.5], [90.5, 9]], 8));
+    case 'TAG': return Math.min(step(fw, [[55.5, 10], [60.5, 9], [65.5, 8]], 7), step(bw, [[tcg ? 65.5 : 70.5, 10], [90.5, 9]], 8));
+    case 'SGC': return Math.min(step(fw, [[55.5, 10.5], [60.5, 10], [65.5, 9], [70.5, 8]], 7), step(bw, [[75.5, 10.5], [90.5, 9]], 8));
+  }
+}
+
+function drawCorners() {
+  const names = { tl: 'Top left', tr: 'Top right', bl: 'Bottom left', br: 'Bottom right' };
+  for (const side of ['front', 'back']) {
+    const el = $(side === 'front' ? 'cFront' : 'cBack'), src = cur[side], m = cur.m[side];
+    el.innerHTML = '';
+    const W = src.width, H = src.height, S = Math.round(W * 0.2);
+    const sd = src.getContext('2d').getImageData(0, 0, W, H);
+    for (const k of Object.keys(names)) {
+      const d = m.corners[k];
+      const box = document.createElement('div'); box.className = 'cn';
+      const cv = document.createElement('canvas'); cv.width = cv.height = S;
+      const x0 = k[1] === 'l' ? 0 : W - S, y0 = k[0] === 't' ? 0 : H - S;
+      const id = new ImageData(S, S);
+      for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+        const p = (y0 + y) * W + x0 + x, i = p * 4, o = (y * S + x) * 4;
+        if (m.mask[p]) { id.data[o] = 255; id.data[o + 1] = 30; id.data[o + 2] = 30; }
+        else { id.data[o] = sd.data[i]; id.data[o + 1] = sd.data[i + 1]; id.data[o + 2] = sd.data[i + 2]; }
+        id.data[o + 3] = 255;
+      }
+      cv.getContext('2d').putImageData(id, 0, 0);
+      const info = document.createElement('div');
+      const note = d.light ? 'Light border hides whitening' : d.score >= 10 ? (d.foil ? 'Clean (foil, lower confidence)' : 'Sharp, no whitening') : d.score >= 9.5 ? 'Tiny touch of white' : d.score >= 8.5 ? 'Some whitening' : 'Clear whitening or wear';
+      info.innerHTML = `<b>${names[k]}<span class="pill ${tone(d.score)}">${d.score == null ? '?' : d.score}</span></b><span>${note}</span>`;
+      box.append(cv, info); el.append(box);
+    }
+  }
+}
+
+function renderScans() {
+  const el = $('scans'); el.innerHTML = '';
+  if (!lightScan) { el.innerHTML = '<p class="muted">Your browser can\'t run the light scan (WebGL is off). Check the surface under a real lamp instead.</p>'; return; }
+  const lbl = { scratch: 'Scratch finder', rakeLeft: 'Low light from the left', rakeTop: 'Low light from the top' };
+  for (const [side, kind] of [['front', 'scratch'], ['front', 'rakeLeft'], ['front', 'rakeTop'], ['back', 'scratch'], ['back', 'rakeLeft']]) {
+    try {
+      const c = lightScan(cur[side], kind), url = c.toDataURL('image/jpeg', 0.9);
+      const f = document.createElement('figure'), b = document.createElement('button'), im = new Image(), cap = document.createElement('figcaption');
+      im.src = url; im.alt = side + ' · ' + lbl[kind];
+      const title = side[0].toUpperCase() + side.slice(1) + ' · ' + lbl[kind];
+      b.append(im); b.setAttribute('aria-label', 'Open ' + title + ' full screen');
+      b.addEventListener('click', () => lightbox.open(url, title));
+      cap.textContent = side + ' · ' + lbl[kind]; f.append(b, cap); el.append(f);
+    } catch {}
+  }
+}
+
+/* ---------- full-screen image viewer with zoom and pan ---------- */
+const lightbox = (() => {
+  const box = $('lbx'), stage = $('lbxStage'), img = $('lbxImg');
+  let z = 1, x = 0, y = 0, fitZ = 1, last = null;
+  const pts = new Map(); let pinch = null;
+  const apply = () => { img.style.transform = `translate(${x}px,${y}px) scale(${z})`; };
+  function fit() {
+    const W = stage.clientWidth, H = stage.clientHeight, iw = img.naturalWidth, ih = img.naturalHeight;
+    fitZ = Math.min(W / iw, H / ih); z = fitZ; x = (W - iw * z) / 2; y = (H - ih * z) / 2; apply();
+  }
+  function zoomAt(f, cx, cy) {
+    const nz = Math.min(fitZ * 8, Math.max(fitZ, z * f));
+    x = cx - (cx - x) * nz / z; y = cy - (cy - y) * nz / z; z = nz; apply();
+  }
+  const center = () => [stage.clientWidth / 2, stage.clientHeight / 2];
+  function open(src, title) {
+    $('lbxCap').textContent = title; box.hidden = false; document.body.style.overflow = 'hidden';
+    img.onload = fit; img.src = src; if (img.complete) fit();
+    $('lbxClose').focus();
+  }
+  function close() { box.hidden = true; document.body.style.overflow = ''; }
+  $('lbxClose').addEventListener('click', close);
+  $('lbxFit').addEventListener('click', fit);
+  $('lbxIn').addEventListener('click', () => zoomAt(1.5, ...center()));
+  $('lbxOut').addEventListener('click', () => zoomAt(1 / 1.5, ...center()));
+  addEventListener('keydown', e => { if (!box.hidden && e.key === 'Escape') close(); });
+  addEventListener('resize', () => { if (!box.hidden) fit(); });
+  stage.addEventListener('wheel', e => { e.preventDefault(); const r = stage.getBoundingClientRect(); zoomAt(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX - r.left, e.clientY - r.top); }, { passive: false });
+  stage.addEventListener('dblclick', e => { const r = stage.getBoundingClientRect(); zoomAt(z > fitZ * 1.5 ? 0.01 : 2.5, e.clientX - r.left, e.clientY - r.top); });
+  stage.addEventListener('pointerdown', e => { stage.setPointerCapture(e.pointerId); pts.set(e.pointerId, [e.clientX, e.clientY]); last = [e.clientX, e.clientY]; });
+  stage.addEventListener('pointermove', e => {
+    if (!pts.has(e.pointerId)) return;
+    pts.set(e.pointerId, [e.clientX, e.clientY]);
+    if (pts.size === 2) {
+      const [a, b] = [...pts.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]), r = stage.getBoundingClientRect();
+      if (pinch) zoomAt(d / pinch, (a[0] + b[0]) / 2 - r.left, (a[1] + b[1]) / 2 - r.top);
+      pinch = d; return;
+    }
+    x += e.clientX - last[0]; y += e.clientY - last[1]; last = [e.clientX, e.clientY]; apply();
+  });
+  const up = e => { pts.delete(e.pointerId); pinch = null; const p = [...pts.values()][0]; if (p) last = p; };
+  stage.addEventListener('pointerup', up); stage.addEventListener('pointercancel', up);
+  return { open };
+})();
+
+$('type').addEventListener('change', () => { if (cur.m) renderAll(); });
+
+$('again').addEventListener('click', () => {
+  $('results').classList.remove('on'); $('form').style.display = '';
+  files.front = files.back = null; cur.m = null;
+  for (const id of ['dFront', 'dBack']) { $(id).querySelector('img')?.remove(); $(id).querySelector('.tag')?.remove(); }
+  $('fFront').value = $('fBack').value = '';
+  ready(); scrollTo({ top: 0, behavior: 'smooth' });
+});
+
+/* ---------- 3D viewer with magnifier ---------- */
+const view = (() => {
+  const v3 = $('v3'), st = $('vstage'), gl = v3.querySelectorAll('.gl'), lp = $('loupe'), lg = lp.getContext('2d');
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let ry = -25, rx = 6, vy = 0, drag = null, spin = !reduce, target = null, idle = 0, mag = false;
+  const setSpin = on => { spin = on; $('vbS').setAttribute('aria-pressed', on); };
+  const sideNow = () => { const a = ((ry % 360) + 360) % 360; return a > 90 && a < 270 ? 'back' : 'front'; };
+  function draw() {
+    v3.style.transform = `rotateX(${rx}deg) rotateY(${ry}deg)`;
+    const a = ((ry % 360) + 360) % 360, back = sideNow() === 'back';
+    $('vbF').setAttribute('aria-pressed', !back); $('vbB').setAttribute('aria-pressed', back);
+    gl.forEach(g => { g.style.setProperty('--gx', (50 + Math.sin(a * Math.PI / 180) * 55) + '%'); g.style.setProperty('--gi', mag ? 0 : (0.03 + Math.abs(Math.sin(a * Math.PI / 90)) * 0.14).toFixed(2)); });
+  }
+  function loop(t) {
+    if (!drag) {
+      if (target !== null) { const d = target - ry; ry += d * 0.13; rx += ((mag ? 0 : 6) - rx) * 0.13; if (Math.abs(d) < 0.15) { ry = target; if (mag) rx = 0; target = null; } }
+      else if (!mag && Math.abs(vy) > 0.04) { ry += vy; vy *= 0.94; }
+      else if (!mag && spin && t - idle > 1400) ry += 0.4;
+    }
+    draw(); requestAnimationFrame(loop);
+  }
+  const go = deg => { target = Math.round((ry - deg) / 360) * 360 + deg; vy = 0; setSpin(false); };
+
+  // magnifier: the card turns face-on and a 3x loupe follows your finger or mouse
+  const ZOOM = 3.2;
+  function showLoupe(cx, cy) {
+    const side = sideNow(), src = cur.view?.[side]; if (!src || target !== null) { lp.hidden = true; return; }
+    const r = v3.getBoundingClientRect(), sr = st.getBoundingClientRect();
+    let u = (cx - r.left) / r.width, v = (cy - r.top) / r.height;
+    if (u < -0.05 || v < -0.05 || u > 1.05 || v > 1.05) { lp.hidden = true; return; }
+    const D = 180;                                   // on-screen size of the loupe (matches the CSS)
+    const size = lp.width, k = src.width / r.width / ZOOM * (size / D);
+    lg.fillStyle = '#17181b'; lg.fillRect(0, 0, size, size);
+    lg.drawImage(src, u * src.width - size / 2 * k, v * src.height - size / 2 * k, size * k, size * k, 0, 0, size, size);
+    // crosshair so you know exactly what point you're looking at
+    lg.strokeStyle = 'rgba(255,203,5,.7)'; lg.lineWidth = 1;
+    lg.beginPath(); lg.moveTo(size / 2 - 8, size / 2); lg.lineTo(size / 2 + 8, size / 2); lg.moveTo(size / 2, size / 2 - 8); lg.lineTo(size / 2, size / 2 + 8); lg.stroke();
+    lp.hidden = false;
+    // sit above the pointer (so a finger doesn't cover it); flip below near the top, keep inside the viewer
+    let lx = cx - sr.left - D / 2, ly = cy - sr.top - D - 28;
+    if (ly < 4) ly = cy - sr.top + 28;
+    lx = Math.max(4, Math.min(sr.width - D - 4, lx)); ly = Math.max(4, Math.min(sr.height - D - 4, ly));
+    lp.style.transform = `translate(${lx}px, ${ly}px)`;
+  }
+  function setMag(on) {
+    mag = on; $('vbM').setAttribute('aria-pressed', on); st.classList.toggle('mag', on);
+    if (on) { setSpin(false); go(sideNow() === 'back' ? 180 : 0); } else { lp.hidden = true; rx = 6; }
+  }
+
+  st.addEventListener('pointerdown', e => {
+    if (mag) { st.setPointerCapture(e.pointerId); showLoupe(e.clientX, e.clientY); return; }
+    drag = { x: e.clientX, y: e.clientY }; target = null; vy = 0; st.classList.add('grab'); st.setPointerCapture(e.pointerId);
+  });
+  st.addEventListener('pointermove', e => {
+    if (mag) { if (e.pointerType === 'mouse' || e.buttons) showLoupe(e.clientX, e.clientY); return; }
+    if (!drag) return; const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag = { x: e.clientX, y: e.clientY }; vy = dx * 0.5; ry += vy; rx = Math.max(-30, Math.min(30, rx - dy * 0.3));
+  });
+  const end = e => { if (mag) { if (e.pointerType !== 'mouse') lp.hidden = true; return; } drag = null; st.classList.remove('grab'); idle = performance.now(); };
+  st.addEventListener('pointerup', end); st.addEventListener('pointercancel', end);
+  st.addEventListener('pointerleave', () => { if (mag) lp.hidden = true; });
+  st.addEventListener('keydown', e => { const k = { ArrowLeft: -15, ArrowRight: 15 }[e.key]; if (k && !mag) { e.preventDefault(); target = null; ry += k; idle = performance.now(); } });
+  $('vbF').addEventListener('click', () => { go(0); if (mag) rx = 0; });
+  $('vbB').addEventListener('click', () => { go(180); if (mag) rx = 0; });
+  $('vbS').addEventListener('click', () => { if (mag) setMag(false); setSpin(!spin); idle = 0; });
+  $('vbM').addEventListener('click', () => setMag(!mag));
+  $('vbR').addEventListener('click', () => {
+    const s = sideNow(); if (!cur[s]) return;
+    cur[s] = rotate(cur[s], 180);
+    analyzeAll(); renderScans(); renderAll();
+  });
+  setSpin(spin); requestAnimationFrame(loop);
+  return { reset() { setMag(false); ry = -25; rx = 6; target = null; setSpin(!reduce); } };
+})();
+
+// expose for testing
+window.SlabReady = { files, cur, grade, prepare, analyzeAll, renderAll, renderScans };
+}
