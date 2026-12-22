@@ -67,7 +67,7 @@ const Analyze = (() => {
         }
         if (cands.length) pts.push({ pos: (s0 + s1) / 2, cands });
       }
-      if (pts.length < 5) return { px: lo, conf: 0, tilt: 0, n: pts.length };
+      if (pts.length < 5) return { cands: [{ at: lo, votes: 0, px: lo, conf: 0, tilt: 0, n: pts.length, res: 9 }], top: 0 };
       // vote: the border's inner edge is the depth most strips agree on. Name bars, text boxes and
       // art only show up in some strips. If two depths are both widely shared, the outer one is the border.
       const all = pts.flatMap(p => p.cands), tol = Math.max(2, span * 0.0025);
@@ -77,25 +77,49 @@ const Analyze = (() => {
       const near = v => { const k = []; for (const p of pts) { let best = null; for (const c of p.cands) if (Math.abs(c - v) <= tol * 2 && (best === null || Math.abs(c - v) < Math.abs(best - v))) best = c; if (best !== null) k.push([p.pos, best]); } return k; };
       const fitRes = k => { let sx = 0, sy = 0, sxx = 0, sxy = 0; const m = k.length; for (const [x, y] of k) { sx += x; sy += y; sxx += x * x; sxy += x * y; }
         const b = (m * sxy - sx * sy) / Math.max(1e-6, m * sxx - sx * sx), a = (sy - b * sx) / m; let r = 0; for (const [x, y] of k) r += (y - (a + b * x)) ** 2; return Math.sqrt(r / m); };
-      // outermost depth that enough strips agree on AND that lines up straight; otherwise the most-voted one
-      let star = null;
+      // every depth that enough strips agree on and that lines up straight is a candidate border line
+      const fitLine = v => {
+        const keep = near(v); if (keep.length < 4) return null;
+        let sx = 0, sy = 0, sxx = 0, sxy = 0; const m = keep.length;
+        for (const [x, y] of keep) { sx += x; sy += y; sxx += x * x; sxy += x * y; }
+        const bSlope = (m * sxy - sx * sy) / Math.max(1e-6, m * sxx - sx * sx), aInt = (sy - bSlope * sx) / m;
+        const width = aInt + bSlope * across / 2;
+        let res = 0; for (const [x, y] of keep) res += (y - (aInt + bSlope * x)) ** 2; res = Math.sqrt(res / m);
+        const conf = Math.max(0, Math.min(1, (keep.length / NB) * 1.2 - res / Math.max(4, width * 0.15)));
+        return { px: width, conf, tilt: bSlope, n: keep.length, res };
+      };
       const order = all.map((v, i) => [v, votes[i]]).sort((a, b) => a[0] - b[0]);
+      const cands = [];
       for (const [v, n] of order) {
-        if (n < Math.max(6, top * 0.4)) continue;
-        const k = near(v); if (k.length >= 6 && fitRes(k) < 1.6) { star = v; break; }
+        if (n < Math.max(5, top * 0.25)) continue;
+        if (cands.some(c => Math.abs(c.at - v) <= tol * 2)) continue;
+        const f = fitLine(v); if (!f || f.n < 5 || f.res > 2) continue;
+        cands.push({ at: v, votes: n, ...f });
+        if (cands.length >= 5) break;
       }
-      if (star === null) { let bi = 0; votes.forEach((n, i) => { if (n > votes[bi] || (n === votes[bi] && all[i] < all[bi])) bi = i; }); star = all[bi]; }
-      let keep = near(star);
-      if (keep.length < 4) return { px: star, conf: 0.1, tilt: 0, n: keep.length };
-      let sx = 0, sy = 0, sxx = 0, sxy = 0; const m = keep.length;
-      for (const [x, y] of keep) { sx += x; sy += y; sxx += x * x; sxy += x * y; }
-      const bSlope = (m * sxy - sx * sy) / Math.max(1e-6, m * sxx - sx * sx), aInt = (sy - bSlope * sx) / m;
-      const mid = across / 2, width = aInt + bSlope * mid;
-      let res = 0; for (const [x, y] of keep) res += (y - (aInt + bSlope * x)) ** 2; res = Math.sqrt(res / m);
-      const conf = Math.max(0, Math.min(1, (keep.length / NB) * 1.2 - res / Math.max(4, width * 0.15)));
-      return { px: width, conf, tilt: bSlope, n: keep.length, res };
+      if (!cands.length) {
+        let bi = 0; votes.forEach((n, i) => { if (n > votes[bi] || (n === votes[bi] && all[i] < all[bi])) bi = i; });
+        const f = fitLine(all[bi]) || { px: all[bi], conf: 0.1, tilt: 0, n: 0, res: 9 };
+        cands.push({ at: all[bi], votes: votes[bi], ...f });
+      }
+      return { cands, top };
     }
-    const L = side('L'), R = side('R'), T = side('T'), B = side('B');
+    // Pick one line per side together. Each line scores by how many strips agree on it (outer lines
+    // preferred, as before), and the set as a whole must make sense for a card: miscentering moves the
+    // print, it doesn't resize it, so left+right and top+bottom should come out about the same.
+    const S = { L: side('L'), R: side('R'), T: side('T'), B: side('B') };
+    const lineScore = (sd, c, i) => Math.log(Math.max(1, c.votes)) - 0.12 * i - (c.res > 1.6 ? 0.3 : 0);
+    let best = null;
+    for (let a = 0; a < S.L.cands.length; a++) for (let b = 0; b < S.R.cands.length; b++)
+      for (let c = 0; c < S.T.cands.length; c++) for (let e = 0; e < S.B.cands.length; e++) {
+        const l = S.L.cands[a], r = S.R.cands[b], t = S.T.cands[c], bt = S.B.cands[e];
+        const sLR = l.px + r.px, sTB = t.px + bt.px, mean = (sLR + sTB) / 2;
+        const shape = ((sLR - sTB) / (0.1 * mean)) ** 2;
+        const skew = Math.max(0, Math.max(l.px, r.px) / sLR - 0.72) * 20 + Math.max(0, Math.max(t.px, bt.px) / sTB - 0.72) * 20;
+        const score = lineScore(S.L, l, a) + lineScore(S.R, r, b) + lineScore(S.T, t, c) + lineScore(S.B, bt, e) - 1.2 * shape - skew;
+        if (!best || score > best.score) best = { score, l, r, t, bt };
+      }
+    const L = best.l, R = best.r, T = best.t, B = best.bt;
     const pct = (a, b) => [Math.round(a / (a + b) * 1000) / 10, Math.round(b / (a + b) * 1000) / 10];
     // the printed frame tilted against the card's edge = diamond cut / tilted print
     const tiltDeg = Math.atan(((L.tilt - R.tilt) / 2 + (T.tilt - B.tilt) / 2) / 2) * 180 / Math.PI;

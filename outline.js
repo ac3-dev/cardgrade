@@ -25,6 +25,7 @@ const Outline = (() => {
       return o;
     };
 
+    const lum = c => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
     const cd = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
     // Sharpest colour step along a line: compares the average colour of a few samples before and
     // after each point. No fixed background colour needed, so uneven lighting and textured
@@ -48,6 +49,7 @@ const Outline = (() => {
 
     // ---------- sides ----------
     const sides = {};
+    const bandMax = cw / 63 * 0.6;                                         // side edge / shadow strip: up to ~0.6 mm
     const reach = cw * 0.014;                                              // detection is accurate to a few px; look ±~0.9 mm
     const defs = {
       top: { len: cw, at: t => [cx0 + t, cy0], n: [0, 1] },
@@ -57,7 +59,7 @@ const Outline = (() => {
     };
     const contrastAll = [];
     for (const [name, S] of Object.entries(defs)) {
-      const N = Math.round(S.len), prof = new Float32Array(N).fill(NaN), mags = [];
+      const N = Math.round(S.len), prof = new Float32Array(N).fill(NaN), faceProf = new Float32Array(N).fill(NaN), mags = [];
       const skip = Math.round(Math.min(cw, ch) * 0.075);                   // keep out of the rounded corners
       const bgAt = new Array(N), cardAt = new Array(N);
       for (let t = 0; t < N; t++) {
@@ -77,6 +79,17 @@ const Outline = (() => {
         }
         if (!best) { best = st[0]; for (const q of st) if (q.mag > best.mag) best = q; }
         prof[t] = best.s; mags.push(best.mag);                             // + = edge sits inside the straight line
+        // the printed face can start a little further in: a thin strip darker than both sides is the card's
+        // side edge (seen at a slight angle) or its shadow, not part of the face that graders measure
+        let face = best.s;
+        for (const q of st) {
+          if (q.s <= face + 0.8 || q.s > best.s + bandMax) continue;
+          const o = lum(samp(x + S.n[0] * (best.s - 2.5), y + S.n[1] * (best.s - 2.5)));
+          const mid = lum(samp(x + S.n[0] * (best.s + q.s) / 2, y + S.n[1] * (best.s + q.s) / 2));
+          const i = lum(samp(x + S.n[0] * (q.s + 2.5), y + S.n[1] * (q.s + 2.5)));
+          if (mid < Math.min(o, i) - 10) { face = q.s; break; }
+        }
+        faceProf[t] = face;
       }
       mags.sort((a, b) => a - b);
       const contrast = mags.length ? mags[mags.length >> 1] : 0;
@@ -84,12 +97,14 @@ const Outline = (() => {
       // smooth single-sample noise (median of 5) so one bad reading can't look like a chip
       const sm = new Float32Array(N).fill(NaN);
       for (let t = 2; t < N - 2; t++) { const v = [prof[t - 2], prof[t - 1], prof[t], prof[t + 1], prof[t + 2]].filter(isFinite).sort((a, b) => a - b); if (v.length >= 3) sm[t] = v[v.length >> 1]; }
-      sides[name] = { prof: sm, contrast, ok: contrast >= 25, len: N, skip, bgAt, cardAt };
+      const smF = new Float32Array(N).fill(NaN);
+      for (let t = 2; t < N - 2; t++) { const v = [faceProf[t - 2], faceProf[t - 1], faceProf[t], faceProf[t + 1], faceProf[t + 2]].filter(isFinite).sort((a, b) => a - b); if (v.length >= 3) smF[t] = v[v.length >> 1]; }
+      sides[name] = { prof: sm, faceProf: smF, contrast, ok: contrast >= 25, len: N, skip, bgAt, cardAt };
     }
 
     // straight-line fit per side; damage = where the outline dips inside that line
     const pxmm = cw / 63;                                                  // pixels per mm (standard card width)
-    const report = { sides: {}, corners: {}, pxmm, lowContrast: contrastAll.some(c => c < 25) };
+    const report = { sides: {}, corners: {}, pxmm, lowContrast: contrastAll.some(c => c < 25), geom: { cw, ch, m } };
     for (const [name, S] of Object.entries(sides)) {
       if (!S.ok) { report.sides[name] = { ok: false }; continue; }
       const pts = []; for (let t = 0; t < S.len; t++) if (isFinite(S.prof[t])) pts.push([t, S.prof[t]]);
@@ -120,7 +135,24 @@ const Outline = (() => {
       }
       const worst = dents.reduce((mx, r) => Math.max(mx, r.depth), 0);
       const okSide = rough / pxmm < 0.1;      // more than ~0.1 mm typical wobble is the photo (foil sparkle, glare), not the cut
-      report.sides[name] = { ok: okSide, rough: rough / pxmm, worst: worst / pxmm, dents: dents.map(r => ({ at: (r.a + r.b) / 2 / S.len, len: (r.b - r.a + 1) / pxmm, depth: r.depth / pxmm })) };
+      // straight line through the face edge (robust: keep the middle 60% of residuals, refit)
+      let face = null;
+      {
+        let fp = []; for (let t = 0; t < S.len; t++) if (isFinite(S.faceProf[t])) fp.push([t, S.faceProf[t]]);
+        if (fp.length >= S.len * 0.3) {
+          let fa = 0, fb = 0;
+          for (let it = 0; it < 4; it++) {
+            let sx = 0, sy = 0, sxx = 0, sxy = 0; const n = fp.length;
+            for (const [x, y] of fp) { sx += x; sy += y; sxx += x * x; sxy += x * y; }
+            fb = (n * sxy - sx * sy) / Math.max(1e-6, n * sxx - sx * sx); fa = (sy - fb * sx) / n;
+            const r = fp.map(([x, y]) => Math.abs(y - (fa + fb * x))).sort((p, q) => p - q), lim = Math.max(0.7, r[Math.floor(r.length * 0.6)] * 2);
+            fp = fp.filter(([x, y]) => Math.abs(y - (fa + fb * x)) <= lim);
+          }
+          const rr = fp.map(([x, y]) => Math.abs(y - (fa + fb * x))).sort((p, q) => p - q);
+          face = { a: fa, b: fb, len: S.len, spread: rr[rr.length >> 1] / pxmm, used: fp.length / S.len };
+        }
+      }
+      report.sides[name] = { ok: okSide, fit: { a, b, len: S.len }, face, rough: rough / pxmm, worst: worst / pxmm, dents: dents.map(r => ({ at: (r.a + r.b) / 2 / S.len, len: (r.b - r.a + 1) / pxmm, depth: r.depth / pxmm })) };
       S.line = [a, b];
     }
 
@@ -192,5 +224,21 @@ const Outline = (() => {
   }
   const flagCorner = c => !!(c && c.ok && c.worst >= 0.5);
   const flagSide = s => !!(s && s.ok && s.worst >= 0.5);
-  return { run, cornerScore, sideScore, flagCorner, flagSide };
+  // Where the real cut edges sit in the straightened card image (inset = the small inset used for that image).
+  // Returns, per side, a function giving the edge position (px from that side of the image) at a point along it (0..1).
+  function edgesIn(report, Wf, Hf, inset = 0.002) {
+    if (!report || !report.geom) return null;
+    const { cw, ch } = report.geom, out = {};
+    const map = { left: ['L', cw, ch, Wf], right: ['R', cw, ch, Wf], top: ['T', ch, cw, Hf], bottom: ['B', ch, cw, Hf] };
+    for (const [name, [k, across, along, full]] of Object.entries(map)) {
+      const sd = report.sides[name];
+      const fc = sd && sd.face;
+      if (!fc || fc.spread > 0.12 || fc.used < 0.35) { out[k] = null; continue; }
+      const { a, b, len } = fc;
+      // offset inward from the detected outline (margin px) -> share of the card -> straightened image px
+      out[k] = t => ((a + b * t * len) / across - inset) / (1 - 2 * inset) * full;
+    }
+    return out;
+  }
+  return { run, cornerScore, sideScore, flagCorner, flagSide, edgesIn };
 })();

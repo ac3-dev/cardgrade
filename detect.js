@@ -207,5 +207,10 @@ const CardFind = (() => {
     og.putImageData(od, 0, 0);
     return out;
   }
-  return { detect, warp };
+  // card share (u, v in 0..1) -> photo pixel, for a quad
+  function project(quad, u, v) {
+    const [a, b, c, d, e, f, g, h] = homography(quad), z = g * u + h * v + 1;
+    return [(a * u + b * v + c) / z, (d * u + e * v + f) / z];
+  }
+  return { detect, warp, project };
 })();

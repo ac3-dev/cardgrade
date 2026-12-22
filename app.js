@@ -96,10 +96,47 @@ async function prepare(side, blob, type) {
   if (side === 'back' && type === 'pokemon') { const r = pokeBackRot(flat); if (r !== null) rot = r; }
   if (!rot && flat.width > flat.height) rot = 90;
   const q = found.quad, cardPx = Math.min(Math.hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]), Math.hypot(q[3][0] - q[0][0], q[3][1] - q[0][1])) / c.width * img.naturalWidth;
-  const out = { src: c, quad: q.map(p => p.slice()), detectedQuad: q.map(p => p.slice()), rot, cardPx };
+  const rq = refineQuad(c, q);
+  const out = { src: c, quad: rq.map(p => p.slice()), detectedQuad: rq.map(p => p.slice()), rawQuad: q.map(p => p.slice()), rot, cardPx };
   straighten(out);
   return out;
 }
+// Tighten the card outline to the exact cut: trace each edge in a straightened copy with background
+// around it, fit a straight line to it, and move the corners to where those lines meet.
+function refineQuad(src, quad) {
+  const len = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  let q = quad.map(p => p.slice());
+  for (let pass = 0; pass < 2; pass++) {
+    const landscape = (len(q[0], q[1]) + len(q[3], q[2])) > (len(q[0], q[3]) + len(q[1], q[2]));
+    const mc = CardFind.warp(src, { quad: q, landscape }, MARGIN, 700);
+    let r; try { r = Outline.run(mc, MARGIN); } catch (e) { return q; }
+    const { cw, ch } = r.geom, W = mc.width, H = mc.height, k = 1 / (1 + 2 * MARGIN), cx0 = W * MARGIN * k, cy0 = H * MARGIN * k;
+    // each side as a line through two points (margin-image px); sides that couldn't be traced stay where they were
+    const line = (name) => {
+      const sd = r.sides[name], fc = sd && sd.face, ok = fc && fc.spread < 0.12 && fc.used > 0.35;
+      const off = t => ok ? fc.a + fc.b * t : 0;
+      if (name === 'left') return [[cx0 + off(0), cy0], [cx0 + off(ch), cy0 + ch]];
+      if (name === 'right') return [[cx0 + cw - off(0), cy0], [cx0 + cw - off(ch), cy0 + ch]];
+      if (name === 'top') return [[cx0, cy0 + off(0)], [cx0 + cw, cy0 + off(cw)]];
+      return [[cx0, cy0 + ch - off(0)], [cx0 + cw, cy0 + ch - off(cw)]];
+    };
+    const meet = (A, B) => {
+      const [[x1, y1], [x2, y2]] = A, [[x3, y3], [x4, y4]] = B, den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+      const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / den;
+      return [x1 + t * (x2 - x1), y1 + t * (y2 - y1)];
+    };
+    const L = line('left'), R = line('right'), T = line('top'), B = line('bottom');
+    const corners = [meet(T, L), meet(T, R), meet(B, R), meet(B, L)];
+    // margin-image px -> card share -> photo px (through the current outline)
+    const nq = corners.map(([X, Y]) => CardFind.project(q, (X + 0.5) / W * (1 + 2 * MARGIN) - MARGIN, (Y + 0.5) / H * (1 + 2 * MARGIN) - MARGIN));
+    const moved = Math.max(...nq.map((p, i) => len(p, q[i])));
+    if (!nq.every(p => isFinite(p[0]) && isFinite(p[1])) || moved > len(q[0], q[1]) * 0.03) return q;   // refuse wild jumps
+    q = nq;
+    if (moved < 0.3) break;
+  }
+  return q;
+}
+
 // (re)build the straightened card and the version with a margin of background, from the photo + outline
 const MARGIN = 0.05;
 function straighten(o) {
@@ -108,6 +145,7 @@ function straighten(o) {
   const f = { quad: q, landscape };
   o.canvas = rotate(CardFind.warp(o.src, f, -0.002, OUT_W), o.rot);
   o.margin = rotate(CardFind.warp(o.src, f, MARGIN, OUT_W), o.rot);
+  o.refM = null;
 }
 
 async function grade() {
@@ -127,13 +165,15 @@ async function grade() {
     }
     cur.src = { front: f, back: b }; cur.manual = {};
     cur.front = f.canvas; cur.back = b.canvas;
-    stT.textContent = 'Measuring centering, corners and edges…'; await tick();
+    stT.textContent = refChoice.front ? 'Lining your card up with the official picture…' : 'Measuring centering, corners and edges…'; await tick();
+    await loadRefs(type); await tick();
     analyzeAll();
     stT.textContent = 'Running the light scan…'; await tick();
     renderScans();
     renderAll();
     $('form').style.display = 'none';
     $('results').classList.add('on');
+    window.__movePicker('results');
     showTab('t-over');
     scrollTo({ top: 0 });
     countUp();
@@ -147,6 +187,82 @@ async function grade() {
   }
 }
 $('go').addEventListener('click', grade);
+
+
+/* ---------- card picker ---------- */
+(() => {
+  const q = $('refQ'), res = $('refRes'), msg = $('refMsg'), sel = $('refSel');
+  const setMsg = t => { msg.textContent = t || ''; };
+  function parse(text) {
+    let t = text.trim().replace(/#/g, ' '), num = '';
+    const m = t.match(/(?:^|\s)([A-Za-z]{0,5}\d+[a-z]?)(?:\s*\/\s*\w+)?\s*$/);
+    if (m && /\d/.test(m[1])) { num = m[1]; t = t.slice(0, m.index).trim(); }
+    return { name: t, num };
+  }
+  async function searchPTCG(name, num) {
+    const parts = [];
+    if (name) parts.push(`name:"${name.replace(/["\\]/g, '')}*"`);
+    if (num) parts.push(`number:${num.replace(/^0+(?=\d)/, '')}`);
+    const u = `https://api.pokemontcg.io/v2/cards?q=${encodeURIComponent(parts.join(' '))}&select=id,name,number,set,images&pageSize=30&orderBy=-set.releaseDate`;
+    const r = await fetch(u); if (!r.ok) throw new Error(r.status);
+    const j = await r.json();
+    return (j.data || []).map(c => ({ label: `${c.name} · ${c.set?.name || ''} ${c.number}${c.set?.printedTotal ? '/' + c.set.printedTotal : ''}`, thumb: c.images?.small, url: c.images?.large }));
+  }
+  async function searchTCGdex(name, num) {
+    const r = await fetch(`https://api.tcgdex.net/v2/en/cards?name=${encodeURIComponent(name)}`); if (!r.ok) throw new Error(r.status);
+    let j = await r.json(); if (!Array.isArray(j)) j = [];
+    if (num) j = j.filter(c => String(c.localId).replace(/^0+(?=\d)/, '').toLowerCase() === num.replace(/^0+(?=\d)/, '').toLowerCase());
+    return j.filter(c => c.image).slice(0, 30).map(c => ({ label: `${c.name} · ${c.id}`, thumb: c.image + '/low.webp', url: c.image + '/high.png' }));
+  }
+  async function search() {
+    const { name, num } = parse(q.value);
+    if (!name && !num) { setMsg('Type the card name, and the number from the bottom corner if you can.'); return; }
+    setMsg('Searching…'); res.innerHTML = '';
+    let list = [];
+    try { list = await searchPTCG(name, num); } catch (e) { }
+    if (!list.length && name) { try { list = await searchTCGdex(name, num); } catch (e) { } }
+    if (!list.length) { setMsg('No match found. Check the spelling, try just the name, or use your own picture below.'); return; }
+    setMsg(list.length === 1 ? 'One match. Tap it to use it.' : `${list.length} matches. Tap yours (check the set and number).`);
+    for (const it of list) {
+      if (!it.url) continue;
+      const b = document.createElement('button'); b.type = 'button';
+      b.innerHTML = `<img alt="" loading="lazy" src="${esc(it.thumb || it.url)}"><span>${esc(it.label)}</span>`;
+      b.addEventListener('click', () => choose({ url: it.url, label: it.label, thumb: it.thumb || it.url }));
+      res.append(b);
+    }
+  }
+  function show() {
+    const c = refChoice.front;
+    sel.hidden = !c;
+    if (c) sel.innerHTML = `<img alt="" src="${esc(c.thumb)}"><div><b>Measuring against</b>${esc(c.label)}</div><button type="button" id="refClear">Remove</button>`;
+    if (c) $('refClear').addEventListener('click', () => { refChoice.front = null; show(); rerun(); });
+  }
+  async function rerun() {
+    if (!cur.m || !$('results').classList.contains('on')) return;
+    setMsg(refChoice.front ? 'Lining your card up with the picture…' : '');
+    await tick();
+    try {
+      await loadRefs($('type').value); await tick();
+      analyzeAll(); renderAll();
+      setMsg(refChoice.front ? (cur.m.front.centering.method === 'reference' ? 'Done. Centering now uses the official picture.' : "That picture didn't line up with your photo. Is it the same card and version?") : '');
+    } catch (e) { console.error(e); setMsg('Something went wrong lining it up.'); }
+  }
+  function choose(c) { refChoice.front = c; res.innerHTML = ''; setMsg(''); show(); rerun(); }
+  $('refGo').addEventListener('click', search);
+  q.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); search(); } });
+  $('refFile').addEventListener('change', e => {
+    const f = e.target.files[0]; if (!f) return;
+    const u = URL.createObjectURL(f);
+    choose({ file: f, key: 'file:' + f.name + ':' + f.size + ':' + f.lastModified, label: f.name, thumb: u });
+    e.target.value = '';
+  });
+  // the database only has Pokémon; for other card types, only your own picture
+  const syncType = () => { $('rpSearch').style.display = $('type').value === 'pokemon' ? '' : 'none'; };
+  $('type').addEventListener('change', syncType); document.querySelectorAll('#chips button').forEach(b => b.addEventListener('click', () => setTimeout(syncType)));
+  syncType();
+  // after grading, the picker moves into the Centering tab; back on the form for a new card
+  window.__movePicker = where => { $(where === 'results' ? 'refHere' : 'refSlot').append($('refPick')); };
+})();
 
 /* ---------- tabs ---------- */
 function showTab(id) {
@@ -187,15 +303,71 @@ function analyzeAll() {
       for (const k of ['tl', 'tr', 'bl', 'br']) merge(a.corners[k], o.corners[k], Outline.cornerScore, Outline.flagCorner);
       for (const k of ['top', 'right', 'bottom', 'left']) merge(a.edges[k], o.sides[k], Outline.sideScore, Outline.flagSide);
     }
-    // border lines the person set by hand win over the automatic ones
+    // ---- centering ----
+    // exact cut lines (the card's face edge) relative to the image edges; borders are measured from these
+    const C = cur[side], edges = o ? Outline.edgesIn(o, C.width, C.height) : null;
+    const cuts = {}; for (const k of ['L', 'R', 'T', 'B']) cuts[k] = edges && edges[k] ? edges[k](0.5) : 0;
+    a.cuts = cuts;
+    const c = a.centering;
+    c.draw = { L: c.L, R: c.R, T: c.T, B: c.B };                     // where the lines sit in the image
+    setBorders(c, { L: c.L - cuts.L, R: c.R - cuts.R, T: c.T - cuts.T, B: c.B - cuts.B });
+    c.method = 'photo';
+    // best: line the print up with an official image of the same card
+    const ref = cur.ref?.[side];
+    if (ref) {
+      const S = cur.src[side];
+      if (!S.refM || S.refM.ref !== ref) { try { S.refM = { ref, m: RefMatch.measure(C, ref, edges) }; } catch (e) { console.warn(e); S.refM = { ref, m: null }; } }
+      const m = S.refM.m;
+      if (m && m.score >= 0.45) {
+        Object.assign(c, { conf: m.score >= 0.6 ? 1 : 0.6, tiltDeg: m.tiltDeg, method: 'reference', score: m.score });
+        c.draw = { L: m.L + cuts.L, R: m.R + cuts.R, T: m.T + cuts.T, B: m.B + cuts.B };
+        setBorders(c, { L: m.L, R: m.R, T: m.T, B: m.B });
+      } else c.refFailed = true;
+    }
+    a.autoCentering = { ...c, draw: { ...c.draw } };
+    // border lines the person set by hand win over the automatic ones (given as distances from the image edges)
     const mc = cur.manual?.[side];
-    if (mc) setCentering(a.centering, mc);
+    if (mc) {
+      c.draw = { ...mc }; setBorders(c, { L: mc.L - cuts.L, R: mc.R - cuts.R, T: mc.T - cuts.T, B: mc.B - cuts.B });
+      Object.assign(c, { conf: 1, manual: true });
+    }
     cur.m[side] = a;
   }
 }
-function setCentering(c, v) {
+function setBorders(c, v) {
   const pct = (a, b) => [Math.round(a / (a + b) * 1000) / 10, Math.round(b / (a + b) * 1000) / 10];
-  Object.assign(c, { L: v.L, R: v.R, T: v.T, B: v.B, lr: pct(v.L, v.R), tb: pct(v.T, v.B), conf: 1, manual: true });
+  Object.assign(c, { L: v.L, R: v.R, T: v.T, B: v.B, lr: pct(v.L, v.R), tb: pct(v.T, v.B) });
+}
+
+/* ---------- reference images (official card pictures) ---------- */
+const refChoice = { front: null };        // { url, label } picked by the person, or { file }
+const refCache = new Map();
+function loadImage(src, cors) {
+  return new Promise((res, rej) => { const i = new Image(); if (cors) i.crossOrigin = 'anonymous'; i.onload = () => res(i); i.onerror = () => rej(new Error('load')); i.src = src; });
+}
+async function prepRef(choice) {
+  const key = choice.url || choice.key;
+  if (refCache.has(key)) return refCache.get(key);
+  let img;
+  if (choice.file) { const u = URL.createObjectURL(choice.file); try { img = await loadImage(u, false); } finally { setTimeout(() => URL.revokeObjectURL(u), 1000); } }
+  else img = await loadImage(choice.url, true);
+  const r = RefMatch.prepare(img);
+  if (!r.ok) throw new Error('frame');
+  refCache.set(key, r); return r;
+}
+// standard Pokémon back: bundled picture, frame lines measured once by hand-checked detection
+async function backRef() {
+  if (refCache.has('back')) return refCache.get('back');
+  const img = await loadImage('refback.jpg', false);
+  const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight; c.getContext('2d').drawImage(img, 0, 0);
+  const k = c.width / 1000;
+  const r = { canvas: c, frame: { L: 43.37 * k, R: 46.84 * k, T: 51.90 * k, B: 48.03 * k }, ok: true };
+  refCache.set('back', r); return r;
+}
+async function loadRefs(type) {
+  cur.ref = { front: null, back: null }; cur.refErr = null;
+  if (refChoice.front) { try { cur.ref.front = await prepRef(refChoice.front); } catch (e) { cur.refErr = 'The card picture couldn\'t be loaded, so centering was measured from your photo alone.'; } }
+  if (type === 'pokemon') { try { cur.ref.back = await backRef(); } catch (e) { } }
 }
 const answers = () => ({});   // surface isn't measured from photos; the light scan is there for the visitor to look over
 
@@ -254,7 +426,8 @@ function renderAll() {
     const cv = document.createElement('canvas'); cv.width = 500; cv.height = Math.round(500 * src.height / src.width); cv.className = 'cimg';
     const g = cv.getContext('2d'); g.drawImage(src, 0, 0, cv.width, cv.height);
     const k = cv.width / src.width;
-    const lines = [[c.L * k, 0, c.L * k, cv.height], [cv.width - c.R * k, 0, cv.width - c.R * k, cv.height], [0, c.T * k, cv.width, c.T * k], [0, cv.height - c.B * k, cv.width, cv.height - c.B * k]];
+    const D = c.draw || c;
+    const lines = [[D.L * k, 0, D.L * k, cv.height], [cv.width - D.R * k, 0, cv.width - D.R * k, cv.height], [0, D.T * k, cv.width, D.T * k], [0, cv.height - D.B * k, cv.width, cv.height - D.B * k]];
     // dark outline under a bright line, so it shows on silver, white and dark borders alike
     for (const [col, lw, dash] of [['rgba(0,0,0,.85)', 4, []], ['#ffcb05', 2, [7, 4]]]) {
       g.strokeStyle = col; g.lineWidth = lw; g.setLineDash(dash);
@@ -276,9 +449,12 @@ function renderAll() {
     for (const sd of ['front', 'back']) {
       const c = cur.m[sd].centering;
       if (c.manual) notes.push(`${cap(sd)}: using the border lines you set.`);
+      else if (c.method === 'reference') notes.push(`${cap(sd)}: measured against ${sd === 'back' ? 'the standard card back' : 'the official picture of this card'} (${Math.round(c.score * 100)}% match).`);
+      else if (c.refFailed) notes.push(`${cap(sd)}: the card picture didn't line up with your photo (is it the same card and version?), so the border was found from the photo alone.`);
       else if (c.conf < 0.35) notes.push(`${cap(sd)}: one border was hard to find. Check the dashed lines and use Adjust border lines if they're off.`);
       if (!c.manual && Math.abs(c.tiltDeg || 0) > 0.35) notes.push(`${cap(sd)}: the print looks tilted about ${Math.abs(c.tiltDeg).toFixed(1)}° against the card's edges (a slight diamond cut). Graders can mark centering down for this.`);
     }
+    if (cur.refErr) notes.push(cur.refErr);
     $('centNote').textContent = notes.join(' ');
   }
   drawCorners();
@@ -477,6 +653,7 @@ $('type').addEventListener('change', () => { if (cur.m) renderAll(); });
 $('again').addEventListener('click', () => {
   $('results').classList.remove('on'); $('form').style.display = '';
   files.front = files.back = null; cur.m = null;
+  window.__movePicker('form'); refChoice.front = null; $('refSel').hidden = true; $('refRes').innerHTML = ''; $('refQ').value = ''; $('refMsg').textContent = '';
   for (const id of ['dFront', 'dBack']) { $(id).querySelector('img')?.remove(); $(id).querySelector('.tag')?.remove(); $(id).classList.remove('has'); }
   $('fFront').value = $('fBack').value = '';
   showErr(''); ready(); scrollTo({ top: 0, behavior: 'smooth' });
@@ -512,8 +689,8 @@ const editor = (() => {
         g.strokeStyle = drag === name ? '#fff' : '#ffcb05'; g.lineWidth = 2; g.setLineDash([8, 5]); g.beginPath(); g.moveTo(a, b); g.lineTo(c, d); g.stroke();
       }
       g.setLineDash([]);
-      const pct = (a, b) => `${Math.round(a / (a + b) * 100)}/${100 - Math.round(a / (a + b) * 100)}`;
-      $('edTitle').textContent = `Border lines · ${side} · L/R ${pct(L.L, L.R)} · T/B ${pct(L.T, L.B)}`;
+      const pct = (a, b) => `${Math.round(a / (a + b) * 100)}/${100 - Math.round(a / (a + b) * 100)}`, cu = cur.m[side].cuts || { L: 0, R: 0, T: 0, B: 0 };
+      $('edTitle').textContent = `Border lines · ${side} · L/R ${pct(L.L - cu.L, L.R - cu.R)} · T/B ${pct(L.T - cu.T, L.B - cu.B)}`;
     }
   }
   // magnified view of what's under your finger, shown away from it
@@ -559,7 +736,7 @@ const editor = (() => {
     mode = m; work = {};
     for (const s2 of ['front', 'back']) {
       if (m === 'outline') work[s2] = cur.src[s2].quad.map(p => p.slice());
-      else { const c = cur.m[s2].centering; work[s2] = { L: c.L, R: c.R, T: c.T, B: c.B }; }
+      else { const D = cur.m[s2].centering.draw; work[s2] = { L: D.L, R: D.R, T: D.T, B: D.B }; }
     }
     $('edTitle').textContent = m === 'outline' ? 'Fix card outline' : 'Adjust border lines';
     $('edHelp').textContent = m === 'outline'
@@ -576,7 +753,7 @@ const editor = (() => {
   addEventListener('resize', () => { if (!box.hidden) draw(); });
   $('edReset').addEventListener('click', () => {
     if (mode === 'outline') work[side] = cur.src[side].detectedQuad.map(p => p.slice());
-    else { if (cur.manual) delete cur.manual[side]; const a = Analyze.run(cur[side], {}); work[side] = { L: a.centering.L, R: a.centering.R, T: a.centering.T, B: a.centering.B }; }
+    else { const D = cur.m[side].autoCentering.draw; work[side] = { L: D.L, R: D.R, T: D.T, B: D.B }; }
     draw();
   });
   $('edApply').addEventListener('click', () => {
@@ -589,8 +766,9 @@ const editor = (() => {
     } else {
       cur.manual = cur.manual || {};
       for (const s2 of ['front', 'back']) {
-        const c = cur.m[s2].centering, w = work[s2];
-        if (['L', 'R', 'T', 'B'].some(k => Math.abs(w[k] - c[k]) > 0.2)) cur.manual[s2] = { ...w };
+        const D = cur.m[s2].centering.draw, A0 = cur.m[s2].autoCentering.draw, w = work[s2];
+        if (['L', 'R', 'T', 'B'].some(k => Math.abs(w[k] - D[k]) > 0.2)) cur.manual[s2] = { ...w };
+        if (['L', 'R', 'T', 'B'].every(k => Math.abs(w[k] - A0[k]) <= 0.2)) delete cur.manual[s2];
       }
       analyzeAll(); renderAll();
     }

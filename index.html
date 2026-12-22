@@ -57,6 +57,21 @@
       </select>
     </div>
 
+    <div class="block" id="refSlot">
+      <div class="refpick" id="refPick">
+        <h3 class="rp-h">Which card is it? <span>Optional. Makes centering exact.</span></h3>
+        <p class="rp-p">We line your photo up with the official picture of the card and measure the borders against its printed frame, instead of guessing where the border ends.</p>
+        <div class="rp-row" id="rpSearch">
+          <input id="refQ" type="search" placeholder="Name and number, e.g. Jirachi 155" autocomplete="off" aria-label="Card name and number">
+          <button id="refGo" class="fixbtn">Find</button>
+        </div>
+        <p class="rp-msg" id="refMsg" aria-live="polite"></p>
+        <div class="rp-res" id="refRes"></div>
+        <div class="rp-sel" id="refSel" hidden></div>
+        <p class="rp-own"><label>Not listed? <span class="rp-link">Use your own picture of the card</span><input type="file" id="refFile" accept="image/*" hidden></label> (a clean scan or an image from a card site).</p>
+      </div>
+    </div>
+
     <div class="block">
       <h2><span class="num">2</span>Add both photos</h2>
       <div class="drops">
@@ -168,6 +183,7 @@
       <p class="pq" id="centNote"></p>
       <div class="two" id="cent"></div>
       <div class="tbl"><table id="capTable"></table></div>
+      <div id="refHere" style="margin-top:14px"></div>
       <p class="note">A single photo is accurate to about ±2 points; a tilted shot can be off by more.</p>
     </div>
 
@@ -214,7 +230,7 @@
   <div class="lb-hint">Drag to move · pinch, scroll or +/− to zoom · Esc to close</div>
 </div>
 
-<footer class="wrap foot">SlabReady is an independent tool and isn't affiliated with PSA, Beckett, CGC, TAG or SGC. Grade standards change; check each company's site before submitting. HEIC support uses <a href="heic-to-LICENSE.txt">heic-to</a> (LGPL); TIFF support uses <a href="UTIF-LICENSE.txt">UTIF.js</a> (MIT).</footer>
+<footer class="wrap foot">SlabReady is an independent tool and isn't affiliated with PSA, Beckett, CGC, TAG or SGC. Grade standards change; check each company's site before submitting. HEIC support uses <a href="heic-to-LICENSE.txt">heic-to</a> (LGPL); TIFF support uses <a href="UTIF-LICENSE.txt">UTIF.js</a> (MIT). Card search and pictures come from the <a href="https://pokemontcg.io">Pokémon TCG API</a> and <a href="https://tcgdex.dev">TCGdex</a>; SlabReady isn't affiliated with Nintendo, The Pokémon Company or either service.</footer>
 
 <script src="formats.js"></script>
 <script src="detect.js"></script>
@@ -222,6 +238,7 @@
 <script src="outline.js"></script>
 <script src="grade.js"></script>
 <script src="lightscan.js"></script>
+<script src="refmatch.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
