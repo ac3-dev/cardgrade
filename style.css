@@ -258,3 +258,5 @@ td b{font:800 20px 'Barlow Condensed',sans-serif}
 .rp-own{margin:12px 0 0;font-size:14px;color:var(--soft)}
 .rp-link{color:var(--ink);text-decoration:underline;cursor:pointer;font-weight:600}
 #refHere .refpick{margin:0 0 14px}
+.rp-sel[hidden]{display:none}
+#refSlot .refpick{border:0;padding:0;background:none}
