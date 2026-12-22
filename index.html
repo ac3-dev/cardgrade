@@ -34,7 +34,7 @@
       <div class="hero-art" aria-hidden="true">
         <div class="slab">
           <div class="slab-label"><span>SLABREADY<br><small>ESTIMATE</small></span><b>10</b></div>
-          <div class="slab-card"><div class="slab-art"></div><div class="slab-lines"><i></i><i></i><i></i></div></div>
+          <div class="slab-card"><div class="slab-art"><i></i><i></i><i></i></div><div class="slab-lines"><i></i><i></i><i></i></div></div>
         </div>
       </div>
     </div>
@@ -105,12 +105,18 @@
 <section id="results">
   <div class="verdict">
     <div class="wrap verdict-in">
-      <div class="v-main">
-        <small id="rBestCo">Best bet</small>
-        <div class="v-grade"><b id="rBest">—</b><span id="rBestLbl"></span></div>
-        <p id="rMeta" class="v-meta"></p>
+      <div class="label">
+        <div class="label-l">
+          <small>SlabReady estimate</small>
+          <strong id="rBestCo">PSA</strong>
+          <span id="rBestLbl"></span>
+        </div>
+        <div class="label-g" id="rBest">—</div>
       </div>
-      <div class="v-rec" id="rRec"></div>
+      <div class="v-side">
+        <p id="rMeta" class="v-meta"></p>
+        <div class="v-rec" id="rRec"></div>
+      </div>
     </div>
   </div>
 

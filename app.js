@@ -178,10 +178,10 @@ function renderGrades() {
   const r = Grade.run(cur.m, answers(), tcg);
   const C = r.companies;
   $('rMeta').textContent = TYPE_NAMES[type] + ' · measured from your photos';
-  $('rBestCo').textContent = 'Best bet · ' + r.best;
+  $('rBestCo').textContent = r.best + ' · best bet';
   $('rBest').textContent = C[r.best].grade;
   $('rBestLbl').textContent = C[r.best].label;
-  $('rRec').innerHTML = '<b>Our take</b>' + esc(r.why);
+  $('rRec').innerHTML = '<b>Recommendation</b>' + esc(r.why);
   const iss = [...new Set([...cur.m.front.quality, ...cur.m.back.quality])];
   const lowConf = Math.min(cur.m.front.centering.conf, cur.m.back.centering.conf) < 0.2;
   if (lowConf) iss.push('The border on one side was hard to find, so centering is less certain. Check the yellow lines in the centering section.');
