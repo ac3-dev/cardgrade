@@ -5,6 +5,7 @@ const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const files = { front: null, back: null };
 const cur = { front: null, back: null, m: null, src: {} };
 const OUT_W = 1000;
+let busy = false;
 
 /* ---------- uploads ---------- */
 function bindDrop(side, dropId, inputId) {
@@ -13,32 +14,38 @@ function bindDrop(side, dropId, inputId) {
     if (!f) return;
     showErr('');
     files[side] = null; ready();
-    d.querySelector('img')?.remove(); d.querySelector('.tag')?.remove();
-    const t = document.createElement('span'); t.className = 'tag'; t.textContent = 'Converting…'; d.append(t);
+    d.querySelector('img')?.remove(); d.querySelector('.tag')?.remove(); d.classList.remove('has');
+    const t = document.createElement('span'); t.className = 'tag busy'; t.textContent = 'Loading…'; d.append(t);
     try {
       const blob = await normalize(f);
       files[side] = blob;
       const img = new Image(); img.alt = side + ' preview'; img.src = URL.createObjectURL(blob);
-      t.textContent = side; d.insertBefore(img, t);
+      t.className = 'tag'; t.textContent = '✓ ' + side; d.insertBefore(img, t); d.classList.add('has');
     } catch (e) {
       t.remove();
       const k = String(e?.kind || '').toUpperCase();
       showErr(`That ${k && k !== 'UNKNOWN' ? k + ' ' : ''}file couldn't be opened as a photo. Try exporting it as a JPG or PNG.`);
     }
     ready();
+    if (files.front && files.back && !busy) grade();   // both in: start straight away
   };
   inp.addEventListener('change', () => take(inp.files[0]));
   d.addEventListener('dragover', e => { e.preventDefault(); d.classList.add('over'); });
   d.addEventListener('dragleave', () => d.classList.remove('over'));
   d.addEventListener('drop', e => { e.preventDefault(); d.classList.remove('over'); take(e.dataTransfer.files[0]); });
 }
+// card-type buttons (they drive the hidden <select id="type"> the rest of the code reads)
+document.querySelectorAll('#chips button').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('#chips button').forEach(x => x.setAttribute('aria-checked', x === b));
+  $('type').value = b.dataset.v; $('type').dispatchEvent(new Event('change'));
+}));
 bindDrop('front', 'dFront', 'fFront');
 bindDrop('back', 'dBack', 'fBack');
 
 function ready() {
   const ok = files.front && files.back;
   $('go').disabled = !ok;
-  $('go').textContent = ok ? 'Grade card' : (files.front || files.back ? 'Add the other photo' : 'Add both photos');
+  $('go').textContent = busy ? 'Grading…' : ok ? 'Grade my card' : (files.front || files.back ? (files.front ? 'Now add the back' : 'Now add the front') : 'Add both photos');
 }
 function showErr(m) { const e = $('err'); e.textContent = m; e.style.display = m ? 'block' : 'none'; }
 
@@ -94,8 +101,10 @@ async function prepare(side, blob, type) {
 }
 
 async function grade() {
+  if (busy) return;
+  busy = true;
   showErr('');
-  $('go').disabled = true;
+  $('go').disabled = true; ready();
   const st = $('status'), stT = $('stText'); st.classList.add('on');
   try {
     const type = $('type').value;
@@ -115,16 +124,40 @@ async function grade() {
     renderAll();
     $('form').style.display = 'none';
     $('results').classList.add('on');
-    scrollTo({ top: 0, behavior: 'smooth' });
+    showTab('t-over');
+    scrollTo({ top: 0 });
+    countUp();
     view.reset();
   } catch (e) {
     console.error(e);
     showErr('Something went wrong while measuring. Try again with a clearer photo.');
   } finally {
+    busy = false;
     st.classList.remove('on'); ready();
   }
 }
 $('go').addEventListener('click', grade);
+
+/* ---------- tabs ---------- */
+function showTab(id) {
+  document.querySelectorAll('#tabs button').forEach(b => b.setAttribute('aria-selected', b.dataset.t === id));
+  document.querySelectorAll('.pane').forEach(p => p.classList.toggle('on', p.id === id));
+}
+document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click', () => {
+  showTab(b.dataset.t);
+  const top = $('tabs').getBoundingClientRect().top + scrollY;
+  if (scrollY > top) scrollTo({ top, behavior: 'smooth' });
+}));
+
+// the big grade counts up when results appear
+function countUp() {
+  const el = $('rBest'), target = parseFloat(el.textContent);
+  if (!isFinite(target) || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const half = target % 1 !== 0, t0 = performance.now(), dur = 700;
+  const step = t => { const k = Math.min(1, (t - t0) / dur), v = target * (1 - Math.pow(1 - k, 3));
+    el.textContent = k < 1 ? (half ? (Math.round(v * 2) / 2).toFixed(1) : Math.round(v)) : String(target); if (k < 1) requestAnimationFrame(step); };
+  requestAnimationFrame(step);
+}
 
 function analyzeAll() {
   cur.m = {
@@ -147,7 +180,8 @@ function renderGrades() {
   $('rMeta').textContent = TYPE_NAMES[type] + ' · measured from your photos';
   $('rBestCo').textContent = 'Best bet · ' + r.best;
   $('rBest').textContent = C[r.best].grade;
-  $('rRec').innerHTML = '<b>Recommendation</b>' + esc(r.why);
+  $('rBestLbl').textContent = C[r.best].label;
+  $('rRec').innerHTML = '<b>Our take</b>' + esc(r.why);
   const iss = [...new Set([...cur.m.front.quality, ...cur.m.back.quality])];
   const lowConf = Math.min(cur.m.front.centering.conf, cur.m.back.centering.conf) < 0.2;
   if (lowConf) iss.push('The border on one side was hard to find, so centering is less certain. Check the yellow lines in the centering section.');
@@ -165,8 +199,8 @@ function renderGrades() {
       TAG: 'Scored from imaging. No 9.5: a card below 950 is a 9.',
       SGC: 'Pristine allows about 55/45; Gem Mint about 60/40.',
     }[k];
-    return `<article class="co${k === r.best ? ' top' : ''}"><header><h3>${k}</h3><span class="g">${g.grade}</span></header>
-      <div class="lbl">${esc(g.label)}</div>${extra}<div class="rng">${note}</div></article>`;
+    return `<article class="co${k === r.best ? ' top' : ''}"><header><h3>${k}</h3>${k === r.best ? '<span class="best-tag">Best bet</span>' : ''}</header>
+      <div class="body"><div class="gl2"><span class="g">${g.grade}</span><span class="lbl">${esc(g.label)}</span></div>${extra}<div class="rng">${note}</div></div></article>`;
   }).join('');
   $('holds').textContent = (r.holds.length ? 'Holding it back: ' + r.holds.join('; ') + '. ' : 'Nothing measurable is holding it back. ') + 'These grades assume a clean surface: look over the light scan and your card under a lamp, since a scratch or dent would lower them.';
 }
@@ -206,6 +240,7 @@ function renderAll() {
       .map(([k, lim]) => { const v = capFor(k, fw, bw, tcg); return `<tr><td><b>${k}</b></td><td>${lim}</td><td><span class="pill ${v >= 10 ? 'p-ok' : v >= 9 ? 'p-warn' : 'p-bad'}">${capLbl(k, v)}</span></td></tr>`; }).join('') + '</tbody>';
 
   drawCorners();
+  drawProblemMap();
 
   // edges table
   $('edges').innerHTML = `<thead><tr><th>Side</th><th>Edge</th><th>Score</th><th>Notes</th></tr></thead><tbody>` +
@@ -253,6 +288,58 @@ function drawCorners() {
       box.append(cv, info); el.append(box);
     }
   }
+}
+
+
+/* ---------- problem map: everything found, marked on the card ---------- */
+function where(x, y, W, H) {
+  const v = y < H / 3 ? 'top' : y > H * 2 / 3 ? 'bottom' : 'middle', h = x < W / 3 ? 'left' : x > W * 2 / 3 ? 'right' : 'center';
+  return v === 'middle' && h === 'center' ? 'center' : v === 'middle' ? h + ' side' : v + (h === 'center' ? '' : '-' + h);
+}
+function drawProblemMap() {
+  const el = $('pmap'), list = $('finds'); el.innerHTML = ''; list.innerHTML = '';
+  const items = [];
+  for (const side of ['front', 'back']) {
+    const src = cur[side], m = cur.m[side], S = m.surface, W = src.width, H = src.height;
+    const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+    const g = cv.getContext('2d'); g.drawImage(src, 0, 0);
+    // grey hatching over areas too busy to check
+    const pat = document.createElement('canvas'); pat.width = pat.height = 12;
+    const pg = pat.getContext('2d'); pg.strokeStyle = 'rgba(30,32,38,.28)'; pg.lineWidth = 2; pg.beginPath(); pg.moveTo(0, 12); pg.lineTo(12, 0); pg.stroke();
+    g.fillStyle = g.createPattern(pat, 'repeat');
+    const margin = Math.round(W * 0.015);
+    for (let by = 0; by < S.bh; by++) for (let bx = 0; bx < S.bw; bx++) {
+      if (S.ok[by * S.bw + bx]) continue;
+      const x = bx * S.B, y = by * S.B; if (x < margin || y < margin || x > W - margin || y > H - margin) continue;
+      g.fillRect(x, y, S.B, S.B);
+    }
+    g.fillStyle = 'rgba(255,255,255,.12)'; // soften so the card still reads
+    // red: whitening (thickened so it shows at this size)
+    g.fillStyle = '#ff2020';
+    for (let p = 0; p < m.mask.length; p++) if (m.mask[p]) g.fillRect(p % W - 1, ((p / W) | 0) - 1, 3, 3);
+    // orange circles: possible scratches and spots
+    g.lineWidth = 5;
+    for (const k of S.marks) {
+      g.strokeStyle = 'rgba(0,0,0,.6)'; g.beginPath(); g.arc(k.x, k.y, k.r + 2, 0, 7); g.stroke();
+      g.strokeStyle = '#ff8a00'; g.lineWidth = 4; g.beginPath(); g.arc(k.x, k.y, k.r, 0, 7); g.stroke(); g.lineWidth = 5;
+    }
+    const box = document.createElement('div'); box.className = 'pm';
+    const nMarks = S.marks.length, nWhite = Object.values(m.corners).concat(Object.values(m.edges)).filter(v => v.score != null && v.score < 10).length;
+    box.innerHTML = `<h3>${side}<span class="pill ${nMarks + nWhite ? 'p-warn' : 'p-ok'}">${nMarks + nWhite ? (nMarks + nWhite) + ' found' : 'Nothing found'}</span></h3>`;
+    const b = document.createElement('button'); b.setAttribute('aria-label', 'Open the ' + side + ' problem map full screen');
+    const url = cv.toDataURL('image/jpeg', 0.9);
+    b.addEventListener('click', () => lightbox.open(url, side[0].toUpperCase() + side.slice(1) + ' · problem map'));
+    b.append(cv); box.append(b);
+    const pct = Math.round(S.checked * 100);
+    const note = document.createElement('p'); note.className = 'muted'; note.style.cssText = 'font-size:13px;margin:0;text-align:center';
+    note.textContent = `${pct}% of this side was smooth enough to check for scratches.`;
+    box.append(note); el.append(box);
+
+    const names = { tl: 'top-left corner', tr: 'top-right corner', bl: 'bottom-left corner', br: 'bottom-right corner', top: 'top edge', bottom: 'bottom edge', left: 'left edge', right: 'right edge' };
+    for (const [k, v] of [...Object.entries(m.corners), ...Object.entries(m.edges)]) if (v.score != null && v.score < 10) items.push([side, `Whitening on the ${names[k]} (scores ${v.score}).`]);
+    for (const k of S.marks) items.push([side, k.kind === 'scratch' ? `Possible scratch or scuff line near the ${where(k.x, k.y, W, H)}. Tilt the card under a lamp to confirm.` : `Possible spot, dent or speck near the ${where(k.x, k.y, W, H)}. Could be dust or a highlight in the printed art: compare with the card, wipe it and check again.`]);
+  }
+  list.innerHTML = items.length ? items.map(([s, t]) => `<li><b>${s}</b><span>${esc(t)}</span></li>`).join('') : '<li><b>All clear</b><span>No whitening, scratches or spots found in the areas that could be checked.</span></li>';
 }
 
 function renderScans() {
@@ -322,9 +409,9 @@ $('type').addEventListener('change', () => { if (cur.m) renderAll(); });
 $('again').addEventListener('click', () => {
   $('results').classList.remove('on'); $('form').style.display = '';
   files.front = files.back = null; cur.m = null;
-  for (const id of ['dFront', 'dBack']) { $(id).querySelector('img')?.remove(); $(id).querySelector('.tag')?.remove(); }
+  for (const id of ['dFront', 'dBack']) { $(id).querySelector('img')?.remove(); $(id).querySelector('.tag')?.remove(); $(id).classList.remove('has'); }
   $('fFront').value = $('fBack').value = '';
-  ready(); scrollTo({ top: 0, behavior: 'smooth' });
+  showErr(''); ready(); scrollTo({ top: 0, behavior: 'smooth' });
 });
 
 /* ---------- 3D viewer with magnifier ---------- */

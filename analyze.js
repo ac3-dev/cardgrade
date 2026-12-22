@@ -129,6 +129,69 @@ const Analyze = (() => {
     return 5;
   };
 
+
+  /* ---------- surface: possible scratches, scuffs and spots ----------
+     Only on smooth parts of the card (plain borders, flat colour). Busy foil and artwork are skipped,
+     because their pattern looks just like damage to a simple check. Scratches catch the light as thin
+     lines that stand out from their surroundings; spots and dents show as small blobs. */
+  function surface(px) {
+    const { W, H, lum, sat } = px;
+    // local mean and texture in a 9x9 window (integral images)
+    const I1 = new Float64Array((W + 1) * (H + 1)), I2 = new Float64Array((W + 1) * (H + 1));
+    for (let y = 0; y < H; y++) { let a = 0, b = 0; for (let x = 0; x < W; x++) { const v = lum[y * W + x]; a += v; b += v * v; const q = (y + 1) * (W + 1) + x + 1; I1[q] = I1[q - W - 1] + a; I2[q] = I2[q - W - 1] + b; } }
+    const I3 = new Float64Array((W + 1) * (H + 1));
+    for (let y = 0; y < H; y++) { let a = 0; for (let x = 0; x < W; x++) { a += sat[y * W + x]; const q = (y + 1) * (W + 1) + x + 1; I3[q] = I3[q - W - 1] + a; } }
+    const box = (I, x0, y0, x1, y1) => I[y1 * (W + 1) + x1] - I[y0 * (W + 1) + x1] - I[y1 * (W + 1) + x0] + I[y0 * (W + 1) + x0];
+    // 1) which areas are smooth enough to check: 20px blocks with low texture
+    const B = 12, bw = Math.ceil(W / B), bh = Math.ceil(H / B), smooth = new Uint8Array(bw * bh), bsd = new Float32Array(bw * bh);
+    for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++) {
+      const x0 = bx * B, y0 = by * B, x1 = Math.min(W, x0 + B), y1 = Math.min(H, y0 + B), n = (x1 - x0) * (y1 - y0);
+      const m = box(I1, x0, y0, x1, y1) / n, sd = Math.sqrt(Math.max(0, box(I2, x0, y0, x1, y1) / n - m * m));
+      bsd[by * bw + bx] = sd; smooth[by * bw + bx] = sd < 13 ? 1 : 0;
+    }
+    // a block counts only if its neighbours are smooth too (keeps away from text and art edges)
+    const ok = new Uint8Array(bw * bh);
+    for (let by = 1; by < bh - 1; by++) for (let bx = 1; bx < bw - 1; bx++) {
+      if (!smooth[by * bw + bx]) continue;
+      let n = 0; for (let j = -1; j <= 1; j++) for (let k = -1; k <= 1; k++) n += smooth[(by + j) * bw + bx + k];
+      ok[by * bw + bx] = n >= 6 ? 1 : 0;   // most neighbours smooth too, so text and art edges stay out
+    }
+    // 2) pixels that stand out from their neighbourhood inside checkable areas
+    const margin = Math.round(W * 0.015), R = 4, A = new Uint8Array(W * H);
+    for (let y = margin; y < H - margin; y++) for (let x = margin; x < W - margin; x++) {
+      const bi = ((y / B) | 0) * bw + ((x / B) | 0);
+      if (!ok[bi]) continue;
+      const x0 = x - R, y0 = y - R, x1 = x + R + 1, y1 = y + R + 1;
+      const m = box(I1, x0, y0, x1, y1) / ((2 * R + 1) ** 2), p = y * W + x;
+      // dust, specks and light-catching scratches are clearly BRIGHTER than their surroundings,
+      // well above that area's normal grain
+      const ms = box(I3, x0, y0, x1, y1) / ((2 * R + 1) ** 2);
+      const d = lum[p] - m;
+      // on coloured surfaces, dust and scratches are also paler than around them;
+      // on grey or white surfaces we can only go by brightness, so ask for a bigger jump
+      if (ms > 60 ? (d > Math.max(24, bsd[bi] * 4) && sat[p] < ms * 0.85) : d > Math.max(55, bsd[bi] * 6)) A[p] = 1;
+    }
+    // 3) group into marks and describe them
+    const seen = new Uint8Array(W * H), found = [], st = [];
+    for (let p0 = 0; p0 < W * H; p0++) {
+      if (!A[p0] || seen[p0]) continue;
+      let n = 0, x0 = W, y0 = H, x1 = 0, y1 = 0, bright = 0, peak = 0; st.push(p0); seen[p0] = 1;
+      while (st.length) {
+        const p = st.pop(), x = p % W, y = (p / W) | 0; n++;
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+        if (lum[p] > 128) bright++; if (lum[p] > peak) peak = lum[p];
+        for (let j = -1; j <= 1; j++) for (let k = -1; k <= 1; k++) { const q = p + j * W + k; if (q >= 0 && q < W * H && A[q] && !seen[q]) { seen[q] = 1; st.push(q); } }
+      }
+      if (n < 3 || n > 900) continue;                        // single-pixel noise, or glare / design
+      const len = Math.hypot(x1 - x0 + 1, y1 - y0 + 1), thick = n / len;
+      const kind = len > 18 && len / Math.max(1, thick) > 6 ? 'scratch' : 'spot';
+      found.push({ kind, x: (x0 + x1) / 2, y: (y0 + y1) / 2, r: Math.max(10, len / 2 + 6), len, strength: n * (kind === 'scratch' ? 3 : 1) });
+    }
+    found.sort((a, b) => b.strength - a.strength);
+    const checked = ok.reduce((a, v) => a + v, 0) / (bw * bh);
+    return { marks: found.slice(0, 12), ok, B, bw, bh, checked };
+  }
+
   /* ---------- photo quality ---------- */
   function quality(px, srcInfo) {
     const { W, H, lum } = px;
@@ -153,7 +216,7 @@ const Analyze = (() => {
     const corners = {}, edges = {};
     for (const k of ['tl', 'tr', 'bl', 'br']) corners[k] = { score: z[k].light ? null : scoreFor(z[k].excess, true, z[k].foil), ...z[k] };
     for (const k of ['top', 'right', 'bottom', 'left']) edges[k] = { score: z[k].light ? null : scoreFor(z[k].excess, false, z[k].foil), ...z[k] };
-    return { centering: cen, corners, edges, mask: w.mask, quality: quality(px, srcInfo), size: [px.W, px.H] };
+    return { centering: cen, corners, edges, mask: w.mask, surface: surface(px), quality: quality(px, srcInfo), size: [px.W, px.H] };
   }
 
   return { run };
