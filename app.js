@@ -95,9 +95,19 @@ async function prepare(side, blob, type) {
   let rot = 0;
   if (side === 'back' && type === 'pokemon') { const r = pokeBackRot(flat); if (r !== null) rot = r; }
   if (!rot && flat.width > flat.height) rot = 90;
-  flat = rotate(flat, rot);
-  const q = found.quad, cardPx = Math.hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]) / c.width * img.naturalWidth;
-  return { canvas: flat, cardPx: Math.min(cardPx, Math.hypot(q[3][0] - q[0][0], q[3][1] - q[0][1]) / c.width * img.naturalWidth) };
+  const q = found.quad, cardPx = Math.min(Math.hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]), Math.hypot(q[3][0] - q[0][0], q[3][1] - q[0][1])) / c.width * img.naturalWidth;
+  const out = { src: c, quad: q.map(p => p.slice()), detectedQuad: q.map(p => p.slice()), rot, cardPx };
+  straighten(out);
+  return out;
+}
+// (re)build the straightened card and the version with a margin of background, from the photo + outline
+const MARGIN = 0.05;
+function straighten(o) {
+  const q = o.quad, len = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const landscape = (len(q[0], q[1]) + len(q[3], q[2])) > (len(q[0], q[3]) + len(q[1], q[2]));
+  const f = { quad: q, landscape };
+  o.canvas = rotate(CardFind.warp(o.src, f, -0.002, OUT_W), o.rot);
+  o.margin = rotate(CardFind.warp(o.src, f, MARGIN, OUT_W), o.rot);
 }
 
 async function grade() {
@@ -115,7 +125,7 @@ async function grade() {
       showErr(`Couldn't find the card's edges in ${which}. Take the card out of its sleeve, lay it on a plain background that contrasts with the border, and make sure all four corners are in the shot.`);
       return;
     }
-    cur.src = { front: f, back: b };
+    cur.src = { front: f, back: b }; cur.manual = {};
     cur.front = f.canvas; cur.back = b.canvas;
     stT.textContent = 'Measuring centering, corners and edges…'; await tick();
     analyzeAll();
@@ -154,16 +164,38 @@ function countUp() {
   const el = $('rBest'), target = parseFloat(el.textContent);
   if (!isFinite(target) || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
   const half = target % 1 !== 0, t0 = performance.now(), dur = 700;
-  const step = t => { const k = Math.min(1, (t - t0) / dur), v = target * (1 - Math.pow(1 - k, 3));
+  const step = t => { const k = Math.max(0, Math.min(1, (t - t0) / dur)), v = target * (1 - Math.pow(1 - k, 3));
     el.textContent = k < 1 ? (half ? (Math.round(v * 2) / 2).toFixed(1) : Math.round(v)) : String(target); if (k < 1) requestAnimationFrame(step); };
   requestAnimationFrame(step);
 }
 
 function analyzeAll() {
-  cur.m = {
-    front: Analyze.run(cur.front, { cardPx: cur.src.front.cardPx }),
-    back: Analyze.run(cur.back, { cardPx: cur.src.back.cardPx }),
-  };
+  cur.m = {};
+  for (const side of ['front', 'back']) {
+    const a = Analyze.run(cur[side], { cardPx: cur.src[side].cardPx });
+    let o = null;
+    try { if (cur.src[side].margin) o = Outline.run(cur.src[side].margin, MARGIN); } catch (e) { console.warn(e); }
+    a.outline = o;
+    // corners and edges: the worse of the whitening check and the outline check
+    const merge = (zone, os, scoreFn, flagFn) => {
+      const osc = os ? scoreFn(os) : null;
+      zone.outlineScore = osc; zone.outlineFlag = os ? flagFn(os) : false; zone.outlineMm = os && os.ok ? os.worst : null;
+      zone.whiteScore = zone.score;
+      zone.score = zone.score == null ? osc : osc == null ? zone.score : Math.min(zone.score, osc);
+    };
+    if (o) {
+      for (const k of ['tl', 'tr', 'bl', 'br']) merge(a.corners[k], o.corners[k], Outline.cornerScore, Outline.flagCorner);
+      for (const k of ['top', 'right', 'bottom', 'left']) merge(a.edges[k], o.sides[k], Outline.sideScore, Outline.flagSide);
+    }
+    // border lines the person set by hand win over the automatic ones
+    const mc = cur.manual?.[side];
+    if (mc) setCentering(a.centering, mc);
+    cur.m[side] = a;
+  }
+}
+function setCentering(c, v) {
+  const pct = (a, b) => [Math.round(a / (a + b) * 1000) / 10, Math.round(b / (a + b) * 1000) / 10];
+  Object.assign(c, { L: v.L, R: v.R, T: v.T, B: v.B, lr: pct(v.L, v.R), tb: pct(v.T, v.B), conf: 1, manual: true });
 }
 const answers = () => ({});   // surface isn't measured from photos; the light scan is there for the visitor to look over
 
@@ -239,6 +271,16 @@ function renderAll() {
     [['PSA', '55/45'], ['BGS', '50/50 (Pristine), 55/45 (9.5)'], ['CGC', '50/50 (Pristine), 55/45 (Gem Mint)'], ['TAG', '~55/45'], ['SGC', '~55/45 (Pristine), ~60/40 (Gem Mint)']]
       .map(([k, lim]) => { const v = capFor(k, fw, bw, tcg); return `<tr><td><b>${k}</b></td><td>${lim}</td><td><span class="pill ${v >= 10 ? 'p-ok' : v >= 9 ? 'p-warn' : 'p-bad'}">${capLbl(k, v)}</span></td></tr>`; }).join('') + '</tbody>';
 
+  {
+    const notes = [], cap = w => w[0].toUpperCase() + w.slice(1);
+    for (const sd of ['front', 'back']) {
+      const c = cur.m[sd].centering;
+      if (c.manual) notes.push(`${cap(sd)}: using the border lines you set.`);
+      else if (c.conf < 0.35) notes.push(`${cap(sd)}: one border was hard to find. Check the dashed lines and use Adjust border lines if they're off.`);
+      if (!c.manual && Math.abs(c.tiltDeg || 0) > 0.35) notes.push(`${cap(sd)}: the print looks tilted about ${Math.abs(c.tiltDeg).toFixed(1)}° against the card's edges (a slight diamond cut). Graders can mark centering down for this.`);
+    }
+    $('centNote').textContent = notes.join(' ');
+  }
   drawCorners();
   drawProblemMap();
 
@@ -246,7 +288,11 @@ function renderAll() {
   $('edges').innerHTML = `<thead><tr><th>Side</th><th>Edge</th><th>Score</th><th>Notes</th></tr></thead><tbody>` +
     ['front', 'back'].flatMap(s => ['top', 'right', 'bottom', 'left'].map(e => {
       const d = cur.m[s].edges[e];
-      const note = d.light ? 'Light or silver border hides whitening' : d.score >= 10 ? (d.foil ? 'Clean (foil border, lower confidence)' : 'Clean') : d.score >= 9.5 ? 'A few white flecks' : 'Whitening or chipping along the edge';
+      const parts = [];
+      if (d.whiteScore == null) parts.push(d.light ? 'Light or silver border hides whitening' : 'Whitening not checked');
+      else parts.push(d.whiteScore >= 10 ? (d.foil ? 'No flecks (foil border, lower confidence)' : 'No white flecks') : d.whiteScore >= 9.5 ? 'A few white flecks' : 'Whitening along the edge');
+      if (d.outlineMm != null) parts.push(d.outlineScore < 10 ? `Chip or notch (about ${d.outlineMm.toFixed(1)} mm)` : d.outlineFlag ? `Possible small ding (about ${d.outlineMm.toFixed(1)} mm)` : 'Straight, clean cut');
+      const note = parts.join(' · ');
       return `<tr><td>${s[0].toUpperCase() + s.slice(1)}</td><td>${e[0].toUpperCase() + e.slice(1)}</td><td><span class="pill ${tone(d.score)}">${fmt(d.score)}</span></td><td>${note}</td></tr>`;
     })).join('') + '</tbody>';
 }
@@ -283,7 +329,12 @@ function drawCorners() {
       }
       cv.getContext('2d').putImageData(id, 0, 0);
       const info = document.createElement('div');
-      const note = d.light ? 'Light border hides whitening' : d.score >= 10 ? (d.foil ? 'Clean (foil, lower confidence)' : 'Sharp, no whitening') : d.score >= 9.5 ? 'Tiny touch of white' : d.score >= 8.5 ? 'Some whitening' : 'Clear whitening or wear';
+      const parts = [];
+      if (d.whiteScore == null) parts.push(d.light ? 'Light border hides whitening' : 'Whitening not checked');
+      else parts.push(d.whiteScore >= 10 ? (d.foil ? 'No whitening (foil, lower confidence)' : 'No whitening') : d.whiteScore >= 9.5 ? 'Tiny touch of white' : d.whiteScore >= 8.5 ? 'Some whitening' : 'Clear whitening');
+      if (d.outlineMm != null) parts.push(d.outlineScore < 10 ? `Shape: chipped or worn (about ${d.outlineMm.toFixed(1)} mm)` : d.outlineFlag ? `Shape: possible ding (about ${d.outlineMm.toFixed(1)} mm), check with the magnifier` : 'Shape: crisp');
+      else parts.push('Shape: hard to judge from this photo');
+      const note = parts.join(' · ');
       info.innerHTML = `<b>${names[k]}<span class="pill ${tone(d.score)}">${d.score == null ? '?' : d.score}</span></b><span>${note}</span>`;
       box.append(cv, info); el.append(box);
     }
@@ -323,8 +374,21 @@ function drawProblemMap() {
       g.strokeStyle = 'rgba(0,0,0,.6)'; g.beginPath(); g.arc(k.x, k.y, k.r + 2, 0, 7); g.stroke();
       g.strokeStyle = '#ff8a00'; g.lineWidth = 4; g.beginPath(); g.arc(k.x, k.y, k.r, 0, 7); g.stroke(); g.lineWidth = 5;
     }
+    // outline problems: circle the corner, or the spot along the edge (red = clear chip, orange = possible ding)
+    const cpos = { tl: [0, 0], tr: [W, 0], bl: [0, H], br: [W, H] };
+    for (const [k, v] of Object.entries(m.corners)) if ((v.outlineScore != null && v.outlineScore < 10) || v.outlineFlag) {
+      const [x, y] = cpos[k], r = W * 0.075, cx = x ? x - r * 0.55 : r * 0.55, cy = y ? y - r * 0.55 : r * 0.55;
+      g.lineWidth = 9; g.strokeStyle = 'rgba(0,0,0,.6)'; g.beginPath(); g.arc(cx, cy, r, 0, 7); g.stroke();
+      g.lineWidth = 6; g.strokeStyle = v.outlineScore < 10 ? '#ff2020' : '#ff8a00'; g.beginPath(); g.arc(cx, cy, r, 0, 7); g.stroke();
+    }
+    for (const [k, v] of Object.entries(m.outline?.sides || {})) if (v && v.ok && v.dents) for (const dn of v.dents) {
+      if (dn.depth < 0.5) continue;
+      const r = W * 0.05, [x, y] = k === 'top' ? [dn.at * W, r * 0.6] : k === 'bottom' ? [dn.at * W, H - r * 0.6] : k === 'left' ? [r * 0.6, dn.at * H] : [W - r * 0.6, dn.at * H];
+      g.lineWidth = 9; g.strokeStyle = 'rgba(0,0,0,.6)'; g.beginPath(); g.arc(x, y, r, 0, 7); g.stroke();
+      g.lineWidth = 6; g.strokeStyle = dn.depth >= 0.9 ? '#ff2020' : '#ff8a00'; g.beginPath(); g.arc(x, y, r, 0, 7); g.stroke();
+    }
     const box = document.createElement('div'); box.className = 'pm';
-    const nMarks = S.marks.length, nWhite = Object.values(m.corners).concat(Object.values(m.edges)).filter(v => v.score != null && v.score < 10).length;
+    const nMarks = S.marks.length, nWhite = Object.values(m.corners).concat(Object.values(m.edges)).filter(v => (v.whiteScore != null && v.whiteScore < 10) || (v.outlineScore != null && v.outlineScore < 10) || v.outlineFlag).length;
     box.innerHTML = `<h3>${side}<span class="pill ${nMarks + nWhite ? 'p-warn' : 'p-ok'}">${nMarks + nWhite ? (nMarks + nWhite) + ' found' : 'Nothing found'}</span></h3>`;
     const b = document.createElement('button'); b.setAttribute('aria-label', 'Open the ' + side + ' problem map full screen');
     const url = cv.toDataURL('image/jpeg', 0.9);
@@ -336,7 +400,11 @@ function drawProblemMap() {
     box.append(note); el.append(box);
 
     const names = { tl: 'top-left corner', tr: 'top-right corner', bl: 'bottom-left corner', br: 'bottom-right corner', top: 'top edge', bottom: 'bottom edge', left: 'left edge', right: 'right edge' };
-    for (const [k, v] of [...Object.entries(m.corners), ...Object.entries(m.edges)]) if (v.score != null && v.score < 10) items.push([side, `Whitening on the ${names[k]} (scores ${v.score}).`]);
+    for (const [k, v] of [...Object.entries(m.corners), ...Object.entries(m.edges)]) {
+      if (v.whiteScore != null && v.whiteScore < 10) items.push([side, `Whitening on the ${names[k]} (scores ${v.whiteScore}).`]);
+      if (v.outlineScore != null && v.outlineScore < 10) items.push([side, `Chip or wear on the ${names[k]}: the outline is missing about ${v.outlineMm.toFixed(1)} mm (scores ${v.outlineScore}).`]);
+      else if (v.outlineFlag) items.push([side, `Possible small ding on the ${names[k]} (about ${v.outlineMm.toFixed(1)} mm). Could be a shadow; check it with the magnifier.`]);
+    }
     for (const k of S.marks) items.push([side, k.kind === 'scratch' ? `Possible scratch or scuff line near the ${where(k.x, k.y, W, H)}. Tilt the card under a lamp to confirm.` : `Possible spot, dent or speck near the ${where(k.x, k.y, W, H)}. Could be dust or a highlight in the printed art: compare with the card, wipe it and check again.`]);
   }
   list.innerHTML = items.length ? items.map(([s, t]) => `<li><b>${s}</b><span>${esc(t)}</span></li>`).join('') : '<li><b>All clear</b><span>No whitening, scratches or spots found in the areas that could be checked.</span></li>';
@@ -414,6 +482,125 @@ $('again').addEventListener('click', () => {
   showErr(''); ready(); scrollTo({ top: 0, behavior: 'smooth' });
 });
 
+
+/* ---------- fix-it tools: drag the card outline or the border lines ---------- */
+const editor = (() => {
+  const box = $('ed'), stage = $('edStage'), cv = $('edCv'), g = cv.getContext('2d'), lp = $('edLoupe'), lg = lp.getContext('2d');
+  let mode = null, side = 'front', work = {}, drag = null, view = { k: 1, ox: 0, oy: 0 };
+  const HANDLE = 22;
+
+  function fit(w, h) {
+    const W = stage.clientWidth - 16, H = stage.clientHeight - 16, k = Math.min(W / w, H / h, 2);
+    cv.width = Math.round(w * k); cv.height = Math.round(h * k); view.k = k;
+  }
+  function draw() {
+    if (mode === 'outline') {
+      const src = cur.src[side].src, q = work[side];
+      fit(src.width, src.height);
+      g.drawImage(src, 0, 0, cv.width, cv.height);
+      g.lineWidth = 2; g.strokeStyle = '#ffcb05'; g.beginPath();
+      q.forEach(([x, y], i) => i ? g.lineTo(x * view.k, y * view.k) : g.moveTo(x * view.k, y * view.k)); g.closePath(); g.stroke();
+      q.forEach(([x, y], i) => { g.fillStyle = drag === i ? '#ffcb05' : 'rgba(255,203,5,.25)'; g.strokeStyle = '#ffcb05'; g.lineWidth = 3; g.beginPath(); g.arc(x * view.k, y * view.k, HANDLE * 0.6, 0, 7); g.fill(); g.stroke(); });
+    } else {
+      const src = cur[side], L = work[side];
+      fit(src.width, src.height);
+      g.drawImage(src, 0, 0, cv.width, cv.height);
+      const k = view.k, W = cv.width, H = cv.height;
+      const lines = { L: [L.L * k, 0, L.L * k, H], R: [W - L.R * k, 0, W - L.R * k, H], T: [0, L.T * k, W, L.T * k], B: [0, H - L.B * k, W, H - L.B * k] };
+      for (const [name, [a, b, c, d]] of Object.entries(lines)) {
+        g.strokeStyle = 'rgba(0,0,0,.8)'; g.lineWidth = 5; g.setLineDash([]); g.beginPath(); g.moveTo(a, b); g.lineTo(c, d); g.stroke();
+        g.strokeStyle = drag === name ? '#fff' : '#ffcb05'; g.lineWidth = 2; g.setLineDash([8, 5]); g.beginPath(); g.moveTo(a, b); g.lineTo(c, d); g.stroke();
+      }
+      g.setLineDash([]);
+      const pct = (a, b) => `${Math.round(a / (a + b) * 100)}/${100 - Math.round(a / (a + b) * 100)}`;
+      $('edTitle').textContent = `Border lines · ${side} · L/R ${pct(L.L, L.R)} · T/B ${pct(L.T, L.B)}`;
+    }
+  }
+  // magnified view of what's under your finger, shown away from it
+  function loupe(cx, cy) {
+    const src = mode === 'outline' ? cur.src[side].src : cur[side];
+    const z = 4, S = lp.width, x = cx / view.k, y = cy / view.k, half = S / 2 / z;
+    lg.fillStyle = '#000'; lg.fillRect(0, 0, S, S);
+    lg.drawImage(src, x - half, y - half, half * 2, half * 2, 0, 0, S, S);
+    lg.strokeStyle = '#ffcb05'; lg.lineWidth = 1; lg.beginPath(); lg.moveTo(S / 2 - 10, S / 2); lg.lineTo(S / 2 + 10, S / 2); lg.moveTo(S / 2, S / 2 - 10); lg.lineTo(S / 2, S / 2 + 10); lg.stroke();
+    const r = stage.getBoundingClientRect(), cr = cv.getBoundingClientRect();
+    lp.style.left = ((cr.left - r.left + cx) < r.width / 2 ? r.width - 184 : 12) + 'px';
+    lp.hidden = false;
+  }
+  const pos = e => { const r = cv.getBoundingClientRect(); return [(e.clientX - r.left) * cv.width / r.width, (e.clientY - r.top) * cv.height / r.height]; };
+  cv.addEventListener('pointerdown', e => {
+    const [x, y] = pos(e);
+    if (mode === 'outline') {
+      let best = -1, bd = 1e9; work[side].forEach(([qx, qy], i) => { const d2 = Math.hypot(qx * view.k - x, qy * view.k - y); if (d2 < bd) { bd = d2; best = i; } });
+      if (bd < HANDLE * 2.2) drag = best;
+    } else {
+      const L = work[side], k = view.k, W = cv.width, H = cv.height;
+      const d = { L: Math.abs(x - L.L * k), R: Math.abs(x - (W - L.R * k)), T: Math.abs(y - L.T * k), B: Math.abs(y - (H - L.B * k)) };
+      const best = Object.entries(d).sort((a, b) => a[1] - b[1])[0];
+      if (best[1] < 30) drag = best[0];
+    }
+    if (drag !== null) { cv.setPointerCapture(e.pointerId); loupe(x, y); draw(); }
+  });
+  cv.addEventListener('pointermove', e => {
+    if (drag === null) return;
+    const [x, y] = pos(e);
+    if (mode === 'outline') { const src = cur.src[side].src; work[side][drag] = [Math.max(0, Math.min(src.width, x / view.k)), Math.max(0, Math.min(src.height, y / view.k))]; }
+    else {
+      const L = work[side], k = view.k, W = cv.width, H = cv.height, lim = v => Math.max(2, Math.min(cur[side].width * 0.3, v));
+      if (drag === 'L') L.L = lim(x / k); if (drag === 'R') L.R = lim((W - x) / k); if (drag === 'T') L.T = lim(y / k); if (drag === 'B') L.B = lim((H - y) / k);
+    }
+    loupe(x, y); draw();
+  });
+  const end = () => { drag = null; lp.hidden = true; draw(); };
+  cv.addEventListener('pointerup', end); cv.addEventListener('pointercancel', end);
+
+  function setSide(s2) { side = s2; $('edF').setAttribute('aria-pressed', s2 === 'front'); $('edB').setAttribute('aria-pressed', s2 === 'back'); draw(); }
+  function open(m) {
+    mode = m; work = {};
+    for (const s2 of ['front', 'back']) {
+      if (m === 'outline') work[s2] = cur.src[s2].quad.map(p => p.slice());
+      else { const c = cur.m[s2].centering; work[s2] = { L: c.L, R: c.R, T: c.T, B: c.B }; }
+    }
+    $('edTitle').textContent = m === 'outline' ? 'Fix card outline' : 'Adjust border lines';
+    $('edHelp').textContent = m === 'outline'
+      ? 'Drag the four yellow dots onto the card\'s corners. For rounded corners, line the dot up with where the two straight edges would meet. The magnifier shows exactly where you are.'
+      : 'Drag each dashed line onto the spot where the border ends and the printed frame or artwork begins. The ratios update as you go.';
+    box.hidden = false; document.body.style.overflow = 'hidden';
+    requestAnimationFrame(() => setSide(side));
+  }
+  function close() { box.hidden = true; document.body.style.overflow = ''; lp.hidden = true; }
+  $('edF').addEventListener('click', () => setSide('front'));
+  $('edB').addEventListener('click', () => setSide('back'));
+  $('edCancel').addEventListener('click', close);
+  addEventListener('keydown', e => { if (!box.hidden && e.key === 'Escape') close(); });
+  addEventListener('resize', () => { if (!box.hidden) draw(); });
+  $('edReset').addEventListener('click', () => {
+    if (mode === 'outline') work[side] = cur.src[side].detectedQuad.map(p => p.slice());
+    else { if (cur.manual) delete cur.manual[side]; const a = Analyze.run(cur[side], {}); work[side] = { L: a.centering.L, R: a.centering.R, T: a.centering.T, B: a.centering.B }; }
+    draw();
+  });
+  $('edApply').addEventListener('click', () => {
+    if (mode === 'outline') {
+      for (const s2 of ['front', 'back']) {
+        const o = cur.src[s2], changed = work[s2].some((p, i) => Math.hypot(p[0] - o.quad[i][0], p[1] - o.quad[i][1]) > 0.3);
+        if (changed) { o.quad = work[s2]; straighten(o); cur[s2] = o.canvas; if (cur.manual) delete cur.manual[s2]; }
+      }
+      analyzeAll(); renderScans(); renderAll();
+    } else {
+      cur.manual = cur.manual || {};
+      for (const s2 of ['front', 'back']) {
+        const c = cur.m[s2].centering, w = work[s2];
+        if (['L', 'R', 'T', 'B'].some(k => Math.abs(w[k] - c[k]) > 0.2)) cur.manual[s2] = { ...w };
+      }
+      analyzeAll(); renderAll();
+    }
+    close();
+  });
+  $('openLines').addEventListener('click', () => open('lines'));
+  $('openOutline').addEventListener('click', () => open('outline'));
+  return { open };
+})();
+
 /* ---------- 3D viewer with magnifier ---------- */
 const view = (() => {
   const v3 = $('v3'), st = $('vstage'), gl = v3.querySelectorAll('.gl'), lp = $('loupe'), lg = lp.getContext('2d');
@@ -481,7 +668,8 @@ const view = (() => {
   $('vbM').addEventListener('click', () => setMag(!mag));
   $('vbR').addEventListener('click', () => {
     const s = sideNow(); if (!cur[s]) return;
-    cur[s] = rotate(cur[s], 180);
+    cur.src[s].rot = (cur.src[s].rot + 180) % 360; straighten(cur.src[s]); cur[s] = cur.src[s].canvas;
+    if (cur.manual) delete cur.manual[s];
     analyzeAll(); renderScans(); renderAll();
   });
   setSpin(spin); requestAnimationFrame(loop);

@@ -160,14 +160,19 @@
     </div>
 
     <div class="pane" id="t-cent" role="tabpanel">
-      <p class="lead">Dashed lines show where each border ends. The fuller the bar, the more one side is bigger than the other.</p>
+      <p class="lead">Dashed lines show where each border ends. If a line is in the wrong place, or the card's outline was found wrong, fix it here and every grade updates.</p>
+      <div class="fixbar">
+        <button class="fixbtn" id="openLines">Adjust border lines</button>
+        <button class="fixbtn" id="openOutline">Fix card outline</button>
+      </div>
+      <p class="pq" id="centNote"></p>
       <div class="two" id="cent"></div>
       <div class="tbl"><table id="capTable"></table></div>
       <p class="note">A single photo is accurate to about ±2 points; a tilted shot can be off by more.</p>
     </div>
 
     <div class="pane" id="t-wear" role="tabpanel">
-      <p class="lead">Red marks any whitening found along the edge. White, silver and foil borders hide whitening, so those show as hard to judge.</p>
+      <p class="lead">Two checks: <b>whitening</b> (red marks along the edge) and <b>shape</b>, which traces the card's outline to find chips, dings and worn corners on any border colour. Small shape readings are flagged rather than counted, because shadows can look like tiny dings.</p>
       <h3 class="sub">Front corners</h3>
       <div class="corners" id="cFront"></div>
       <h3 class="sub">Back corners</h3>
@@ -177,7 +182,7 @@
     </div>
 
     <div class="pane" id="t-map" role="tabpanel">
-      <div class="legend"><span><i class="k-red"></i>Whitening</span><span><i class="k-org"></i>Possible scratch, scuff or spot</span><span><i class="k-hatch"></i>Too busy to check</span></div>
+      <div class="legend"><span><i class="k-red"></i>Whitening or a clear chip</span><span><i class="k-org"></i>Possible scratch, spot or small ding</span><span><i class="k-hatch"></i>Too busy to check</span></div>
       <div class="two" id="pmap"></div>
       <ul class="finds" id="finds"></ul>
     </div>
@@ -194,6 +199,15 @@
   </div>
 </section>
 
+<div class="ed" id="ed" hidden>
+  <div class="ed-bar">
+    <span id="edTitle">Adjust</span>
+    <span class="ed-btns"><button id="edF" aria-pressed="true">Front</button><button id="edB" aria-pressed="false">Back</button><button id="edReset">Reset</button><button id="edCancel">Cancel</button><button id="edApply" class="ok">Apply</button></span>
+  </div>
+  <div class="ed-help" id="edHelp"></div>
+  <div class="ed-stage" id="edStage"><canvas id="edCv"></canvas><canvas id="edLoupe" class="ed-loupe" width="200" height="200" hidden></canvas></div>
+</div>
+
 <div class="lb-wrap" id="lbx" hidden>
   <div class="lb-bar"><span id="lbxCap"></span><span class="lb-btns"><button id="lbxOut" aria-label="Zoom out">−</button><button id="lbxIn" aria-label="Zoom in">+</button><button id="lbxFit">Fit</button><button id="lbxClose" aria-label="Close">Close</button></span></div>
   <div class="lb-stage" id="lbxStage"><img id="lbxImg" alt=""></div>
@@ -205,6 +219,7 @@
 <script src="formats.js"></script>
 <script src="detect.js"></script>
 <script src="analyze.js"></script>
+<script src="outline.js"></script>
 <script src="grade.js"></script>
 <script src="lightscan.js"></script>
 <script src="app.js"></script>

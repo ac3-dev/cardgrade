@@ -222,3 +222,19 @@ td b{font:800 20px 'Barlow Condensed',sans-serif}
 
 .foot{font-size:13px;color:var(--psoft);padding-top:20px;padding-bottom:30px;border-top:1px solid var(--pline);margin-top:20px}
 .foot a{color:inherit}
+
+/* fix-it tools */
+.fixbar{display:flex;flex-wrap:wrap;gap:8px;margin:-4px 0 14px}
+.fixbtn{min-height:46px;padding:0 18px;border:2px solid var(--ink);border-radius:3px;background:var(--card);font:800 17px 'Barlow Condensed',sans-serif;text-transform:uppercase}
+.fixbtn:hover{background:var(--ink);color:var(--acc)}
+.ed{position:fixed;inset:0;z-index:60;background:#0d0e10;color:#ececec;display:flex;flex-direction:column}
+.ed[hidden]{display:none}
+.ed-bar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);font:800 20px 'Barlow Condensed',sans-serif;text-transform:uppercase}
+.ed-btns{display:flex;flex-wrap:wrap;gap:6px}
+.ed-btns button{min-height:44px;padding:0 14px;border:1px solid #3a3c42;border-radius:3px;background:none;color:#ececec;font:800 16px 'Barlow Condensed',sans-serif;text-transform:uppercase}
+.ed-btns button[aria-pressed=true]{background:#2a2c31;border-color:#7a7d85}
+.ed-btns button.ok{background:var(--acc);color:var(--ink);border-color:var(--acc)}
+.ed-help{padding:8px 14px;font-size:14px;color:var(--soft)}
+.ed-stage{flex:1;min-height:0;position:relative;overflow:hidden;touch-action:none;display:grid;place-items:center}
+.ed-stage canvas#edCv{max-width:100%;max-height:100%}
+.ed-loupe{position:absolute;top:12px;left:12px;width:170px;height:170px;border:3px solid var(--acc);border-radius:50%;pointer-events:none;background:#000}

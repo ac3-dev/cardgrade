@@ -18,55 +18,92 @@ const Analyze = (() => {
   const median = a => { if (!a.length) return 0; const s = Float32Array.from(a).sort(); return s[s.length >> 1]; };
 
   /* ---------- centering ----------
-     Average the colour along many lines across the middle of each side, then find where
-     the border ends (the strongest, most consistent colour change between ~1% and 15% in). */
+     Each border is measured in ~24 separate strips along its length. In every strip the colour is
+     averaged across a few rows, and the border's inner edge is the FIRST strong colour change coming
+     in from the card's edge (name bars and text boxes further in can be stronger, so we don't take
+     the maximum). A straight line is then fitted through the strips, throwing out strips that hit
+     something odd, and the border width is read off that line. Sub-pixel accurate. */
   function centering(px) {
     const { W, H, d } = px;
+    const NB = 24;
     function side(name) {
       const horiz = name === 'L' || name === 'R';
-      const span = horiz ? W : H, depth = Math.round(span * 0.16);
-      const across = horiz ? H : W, a0 = Math.round(across * 0.28), a1 = Math.round(across * 0.72);
-      const prof = new Float32Array(depth * 3);
-      let n = 0;
-      for (let a = a0; a < a1; a += 2) {
-        n++;
-        for (let k = 0; k < depth; k++) {
-          let x, y;
-          if (name === 'L') { x = k; y = a; } else if (name === 'R') { x = W - 1 - k; y = a; }
-          else if (name === 'T') { x = a; y = k; } else { x = a; y = H - 1 - k; }
-          const i = (y * W + x) * 4;
-          prof[k * 3] += d[i]; prof[k * 3 + 1] += d[i + 1]; prof[k * 3 + 2] += d[i + 2];
+      const span = horiz ? W : H, across = horiz ? H : W;
+      // start ~2.2% in: the card's own edge (bevel shine, slight crop) sits inside the first ~2%, real borders are wider
+      const depth = Math.round(span * 0.17), lo = Math.max(6, Math.round(span * 0.022)), hi = depth - 4;
+      const a0 = across * 0.12, a1 = across * 0.88, bw = (a1 - a0) / NB;
+      const pts = [];
+      for (let b = 0; b < NB; b++) {
+        const s0 = Math.round(a0 + b * bw), s1 = Math.round(a0 + (b + 1) * bw);
+        const prof = new Float32Array(depth * 3); let n = 0;
+        for (let a = s0; a < s1; a++) {
+          n++;
+          for (let k = 0; k < depth; k++) {
+            let x, y;
+            if (name === 'L') { x = k; y = a; } else if (name === 'R') { x = W - 1 - k; y = a; }
+            else if (name === 'T') { x = a; y = k; } else { x = a; y = H - 1 - k; }
+            const i = (y * W + x) * 4;
+            prof[k * 3] += d[i]; prof[k * 3 + 1] += d[i + 1]; prof[k * 3 + 2] += d[i + 2];
+          }
         }
+        for (let k = 0; k < prof.length; k++) prof[k] /= n;
+        const g = new Float32Array(depth);
+        for (let k = 2; k < depth - 2; k++) {
+          let s = 0; for (let c = 0; c < 3; c++) s += Math.abs(prof[(k + 1) * 3 + c] - prof[(k - 1) * 3 + c]);
+          g[k] = s;
+        }
+        // light smoothing so a single noisy pixel can't win
+        const gs = new Float32Array(depth);
+        for (let k = 1; k < depth - 1; k++) gs[k] = (g[k - 1] + 2 * g[k] + g[k + 1]) / 4;
+        let mx = 0; for (let k = lo; k < hi; k++) if (gs[k] > mx) mx = gs[k];
+        if (mx < 12) continue;                                  // nothing clear in this strip
+        // every clear edge in this strip is a candidate (sub-pixel via a parabola through the peak)
+        const cands = [];
+        for (let k = lo; k < hi; k++) {
+          if (gs[k] < mx * 0.3 || gs[k] < gs[k - 1] || gs[k] < gs[k + 1]) continue;
+          const y0 = gs[k - 1], y1 = gs[k], y2 = gs[k + 1], den = y0 - 2 * y1 + y2;
+          cands.push(k + (den < 0 ? Math.max(-0.5, Math.min(0.5, 0.5 * (y0 - y2) / den)) : 0));
+          if (cands.length >= 8) break;
+        }
+        if (cands.length) pts.push({ pos: (s0 + s1) / 2, cands });
       }
-      for (let k = 0; k < prof.length; k++) prof[k] /= n;
-      const g = new Float32Array(depth);
-      for (let k = 3; k < depth - 3; k++) {
-        let s = 0; for (let c = 0; c < 3; c++) s += Math.abs(prof[(k + 2) * 3 + c] - prof[(k - 2) * 3 + c]);
-        g[k] = s;
+      if (pts.length < 5) return { px: lo, conf: 0, tilt: 0, n: pts.length };
+      // vote: the border's inner edge is the depth most strips agree on. Name bars, text boxes and
+      // art only show up in some strips. If two depths are both widely shared, the outer one is the border.
+      const all = pts.flatMap(p => p.cands), tol = Math.max(2, span * 0.0025);
+      const votes = all.map(v => pts.reduce((n, p) => n + (p.cands.some(c => Math.abs(c - v) <= tol) ? 1 : 0), 0));
+      const top = Math.max(...votes);
+      // strips' candidates nearest a depth, as points for a line fit
+      const near = v => { const k = []; for (const p of pts) { let best = null; for (const c of p.cands) if (Math.abs(c - v) <= tol * 2 && (best === null || Math.abs(c - v) < Math.abs(best - v))) best = c; if (best !== null) k.push([p.pos, best]); } return k; };
+      const fitRes = k => { let sx = 0, sy = 0, sxx = 0, sxy = 0; const m = k.length; for (const [x, y] of k) { sx += x; sy += y; sxx += x * x; sxy += x * y; }
+        const b = (m * sxy - sx * sy) / Math.max(1e-6, m * sxx - sx * sx), a = (sy - b * sx) / m; let r = 0; for (const [x, y] of k) r += (y - (a + b * x)) ** 2; return Math.sqrt(r / m); };
+      // outermost depth that enough strips agree on AND that lines up straight; otherwise the most-voted one
+      let star = null;
+      const order = all.map((v, i) => [v, votes[i]]).sort((a, b) => a[0] - b[0]);
+      for (const [v, n] of order) {
+        if (n < Math.max(6, top * 0.4)) continue;
+        const k = near(v); if (k.length >= 6 && fitRes(k) < 1.6) { star = v; break; }
       }
-      const lo = Math.max(4, Math.round(span * 0.012)), hi = depth - 4;
-      let mxg = 0; for (let k = lo; k < hi; k++) if (g[k] > mxg) mxg = g[k];
-      // the border's inner edge is the FIRST strong edge coming in from the card's edge
-      // (name bars, text boxes and artwork further in can be stronger, so don't just take the maximum)
-      let best = -1;
-      for (let k = lo; k < hi; k++) if (g[k] >= mxg * 0.45 && g[k] >= g[k - 1] && g[k] >= g[k + 1]) { best = k; break; }
-      if (best < 0) { best = lo; for (let k = lo; k < hi; k++) if (g[k] > g[best]) best = k; }
-      // settle on the peak of that edge
-      while (best + 1 < hi && g[best + 1] > g[best]) best++;
-      const bv = g[best];
-      // confidence: how much the winning edge stands out from everything else in the search range
-      const rest = []; for (let k = lo; k < hi; k++) if (Math.abs(k - best) > 6) rest.push(g[k]);
-      rest.sort((a, b) => b - a);
-      const second = rest[0] || 1, typical = median(rest) || 1;
-      const conf = Math.min(1, Math.max(0, (bv / second - 1) * 1.5)) * 0.5 + Math.min(1, bv / typical / 6) * 0.5;
-      return { px: best, conf };
+      if (star === null) { let bi = 0; votes.forEach((n, i) => { if (n > votes[bi] || (n === votes[bi] && all[i] < all[bi])) bi = i; }); star = all[bi]; }
+      let keep = near(star);
+      if (keep.length < 4) return { px: star, conf: 0.1, tilt: 0, n: keep.length };
+      let sx = 0, sy = 0, sxx = 0, sxy = 0; const m = keep.length;
+      for (const [x, y] of keep) { sx += x; sy += y; sxx += x * x; sxy += x * y; }
+      const bSlope = (m * sxy - sx * sy) / Math.max(1e-6, m * sxx - sx * sx), aInt = (sy - bSlope * sx) / m;
+      const mid = across / 2, width = aInt + bSlope * mid;
+      let res = 0; for (const [x, y] of keep) res += (y - (aInt + bSlope * x)) ** 2; res = Math.sqrt(res / m);
+      const conf = Math.max(0, Math.min(1, (keep.length / NB) * 1.2 - res / Math.max(4, width * 0.15)));
+      return { px: width, conf, tilt: bSlope, n: keep.length, res };
     }
     const L = side('L'), R = side('R'), T = side('T'), B = side('B');
     const pct = (a, b) => [Math.round(a / (a + b) * 1000) / 10, Math.round(b / (a + b) * 1000) / 10];
+    // the printed frame tilted against the card's edge = diamond cut / tilted print
+    const tiltDeg = Math.atan(((L.tilt - R.tilt) / 2 + (T.tilt - B.tilt) / 2) / 2) * 180 / Math.PI;
     return {
       L: L.px, R: R.px, T: T.px, B: B.px,
       lr: pct(L.px, R.px), tb: pct(T.px, B.px),
       conf: Math.min(L.conf, R.conf, T.conf, B.conf),
+      sides: { L, R, T, B }, tiltDeg,
     };
   }
 
