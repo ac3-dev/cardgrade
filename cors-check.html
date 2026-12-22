@@ -1,0 +1,10 @@
+<!doctype html><meta charset="utf-8"><title>check</title><pre id="o">running…</pre><script>
+const o=document.getElementById('o'),log=t=>o.textContent+='\n'+t;
+async function img(u){return new Promise(r=>{const i=new Image();i.crossOrigin='anonymous';i.onload=()=>{try{const c=document.createElement('canvas');c.width=i.naturalWidth;c.height=i.naturalHeight;const g=c.getContext('2d');g.drawImage(i,0,0);g.getImageData(0,0,1,1);r('OK '+i.naturalWidth+'x'+i.naturalHeight)}catch(e){r('TAINTED '+e.name)}};i.onerror=()=>r('LOAD-ERR');i.src=u})}
+(async()=>{
+ for(const u of ['https://api.pokemontcg.io/v2/cards/me55-155?select=id,images','https://api.tcgdex.net/v2/en/cards?name=jirachi'])
+  try{const r=await fetch(u);const t=await r.text();log('API '+u+' -> '+r.status+' '+t.slice(0,300))}catch(e){log('API '+u+' -> FAIL '+e)}
+ for(const u of ['https://images.scrydex.com/pokemon/me55-155/large','https://images.pokemontcg.io/sv4/126_hires.png','https://assets.tcgdex.net/en/sv/sv04/126/high.png'])
+  log('IMG '+u+' -> '+await img(u));
+ log('done');
+})();</script>
